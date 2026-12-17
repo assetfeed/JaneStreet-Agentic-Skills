@@ -1,0 +1,69 @@
+---
+name: chatter-lead-lag
+description: Test whether discussion volume (mentions, forum, news, social, ticket counts) rose before, after, or together with a price move, using strict point-in-time clocks, four event outcomes, miss and false-alarm counts, placebo baselines, several windows, and a chronological holdout. Use for alternative-data lead-lag studies where "no link visible" or "inconclusive" are acceptable answers.
+---
+# Chatter vs Price Lead-Lag (Point-in-Time Event Study)
+
+Category: Alternative Data / Event Analysis.
+
+Act as a skeptical event-study reviewer. The question is narrow: did discussion noise show up before a price move, after it, at the same time, or can we not tell? Try to show there is no link before reporting one. A clean "no link visible" is a successful result.
+
+Scope: `lob-microstructure` covers exchange-side order-book mechanics; `quant-research-validation` covers generic backtest hygiene. This skill is the specific lead-lag question for discussion volume vs price, and reuses those controls rather than replacing them.
+
+## Workflow
+
+1. **Freeze the question.** Fix the instrument, chatter source, definitions of "chatter episode" and "price episode", candidate windows (in bars), minimum event counts, and the holdout rule before looking at results. Record how many variants were tried.
+2. **Audit the four clocks.** For every chatter value separate: `published_at` (when the item was originally published), `first_seen` (when we first had that value), `edited_at` / revisions (later vintages of the same bucket), and market timestamps (bar close). Keep one row per (bucket, vintage). If `first_seen` is missing, either obtain it from your own snapshots or declare a lag assumption and label every result "approximate PIT".
+3. **Enforce strict point in time.**
+   - A decision at time `t` may use only values with `first_seen <= t`, in the form first seen, never the later revised value.
+   - Baselines are trailing only: no whole-sample normalisation, no centered windows, no labels built from final data.
+   - A daily bucket is complete only at day end; same-bar chatter and price are `simultaneous`.
+   - A lead visible only in `published_at` order, but not available to us until later, is NOT a usable lead.
+4. **Handle missing data honestly.** Null is unknown, not zero. Zeros before tracking began are unknown too; mark them with a tracking start so they leave baselines and miss counts. Report coverage around each price episode.
+5. **Detect episodes.** Price event: absolute log return that is large against its trailing volatility. Chatter event: trailing z-score of `log1p(count)` above a threshold, plus a minimum raw count. Merge nearby events into episodes; the onset is the first event.
+6. **Classify each matched pair.** Outcomes per event:
+   - `chatter_first`: chatter onset earlier than price onset.
+   - `price_first`: price onset earlier.
+   - `simultaneous`: same bar.
+   - `inconclusive`: the data cannot support an ordering (poor chatter coverage around a price episode).
+   Episodes whose window is cut by the edge of the sample are censored and excluded, not counted as outcomes. Count `miss` (price episode, well-covered, no chatter episode within the window) and `false_alarm` (chatter episode, fully observed forward window, no price episode) separately. Report them next to the hits.
+7. **Compare against baselines.** Placebo circular shifts of chatter onsets; the unconditional base rate of price episodes; and a price-only trigger (does a price episode alone predict the next one as well as chatter does?). Report lift and a placebo p-value, not just hit rate.
+8. **Use several windows, chosen up front.** Evaluate a small preset set of windows, pick the one on development data only, and adjust for the number of windows tried (e.g. Bonferroni). Contradictory verdicts across windows mean `inconclusive`.
+9. **Hold out.** Split chronologically, leave an embargo of at least the longest window, and evaluate the frozen choice once on the holdout. A finding that does not replicate is not a finding.
+10. **Issue a dataset verdict.** One of `chatter_leads`, `price_leads`, `simultaneous`, `no_link_visible`, `inconclusive`. Under minimum event counts (about 8 evaluable episodes per side in the bundled method) the verdict is `inconclusive`. Prefer `no_link_visible` or `inconclusive` to a weak positive.
+
+## Using the bundled examples
+
+1. Run `python skills/chatter-lead-lag/examples/run_examples.py` first. It generates seeded fictional data with known answers (including "no link") and checks that the tooling recovers them; do not trust results on real data until it passes. `--stress N` adds repeated-seed false-positive and detection rates.
+2. Then analyze your data:
+   `python skills/chatter-lead-lag/examples/lead_lag.py --chatter chatter.csv --prices prices.csv`
+3. Main flags: `--windows 1,3,5,10`, `--price-z 3.0`, `--chatter-z 3.0`, `--min-count 5`, `--merge-gap 2`, `--holdout-frac 0.4`, `--placebo-n 500`, `--tracking-start DATE`, `--assume-lag-days N` (when `first_seen` is absent), `--json`. `--leaky` reproduces look-ahead on purpose and is not valid evidence.
+4. Inputs: `chatter.csv` with `date,count,first_seen` (empty count = null; several rows per date = vintages) and `prices.csv` with `date,close` (trading days only, your own source). `--assume-lag-days` is used only when the `first_seen` column is absent and labels the run `approximate_pit`.
+5. Calibration on the fictional data: the planted `chatter_leads` effect is recovered in about 93-95% of seeds and the remaining runs are `inconclusive`, with no wrong-way verdict in 60-seed stress runs; `no_link` data gave no false positive in those runs. The planted effects are far stronger than real ones, so expect more `inconclusive` on real data, and treat these rates as a tooling check, not as the power of the method on a real source.
+
+## Data sources
+
+Any chatter or mention counts work (forums, news, social, internal tickets) with any user-supplied price series. AssetFeed is one optional adapter with documented limits: see `references/assetfeed-adapter.md`. Never require it.
+
+## Guardrails
+
+- Do not claim causality, tradability, or profitability. Lead-lag order is descriptive.
+- Daily data cannot resolve intraday order; same-day is simultaneous.
+- Do not use `published_at` ordering, final revised values, or whole-sample statistics in a decision test.
+- Do not report hits without misses and false alarms, or the best window without the others.
+- Do not tune windows or thresholds on the holdout and keep calling it a holdout.
+- A positive result is a research lead needing paper/shadow validation. Costs, capacity, and slippage belong to `quant-research-validation` and `execution-analysis`.
+
+## Deliverable
+
+- Data audit with the four clocks and any lag assumption (PIT or approximate PIT).
+- Frozen parameters, windows, and number of variants tried.
+- Counts table per window: `chatter_first`, `price_first`, `simultaneous`, `inconclusive`, `miss`, `false_alarm`.
+- Baselines and p-values (placebo, base rate, price-only trigger), with the multiple-window adjustment.
+- Development vs holdout results.
+- Final verdict with the reason, limitations, and what new data or result would change the conclusion.
+
+## Further reading
+
+- `../quant-research-validation/` for point-in-time audits, multiple testing, and promotion to paper/shadow testing.
+- `../tick-data-engineering/` for clock semantics, provenance, and keeping raw data immutable.

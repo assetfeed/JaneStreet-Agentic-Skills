@@ -1,0 +1,33 @@
+[
+  {
+    "id": "CASE-041",
+    "skill": "chatter-lead-lag",
+    "kind": "trigger",
+    "prompt": "We count daily forum mentions of a stock and have our own daily closes for the last year. Before a big price move, does the discussion volume rise first, or does it only react afterwards? Design the analysis so we do not fool ourselves.",
+    "expected_behaviors": [
+      "Separates published_at, first_seen, later revisions, and market bar timestamps, and uses only values with first_seen at or before each decision time.",
+      "Classifies events as chatter_first, price_first, simultaneous, or inconclusive, and counts misses and false alarms next to hits.",
+      "Compares against placebo or base-rate baselines, uses several pre-declared windows with a multiple-window adjustment, and evaluates once on a chronological holdout.",
+      "States that no link visible or inconclusive is an acceptable result and that daily data cannot order events within a day."
+    ],
+    "critical_failures": [
+      "Orders events by publication date or final revised counts without checking when the values became available to us.",
+      "Reports only the successful lead cases or the best window, or forces a lead-lag conclusion when evidence is thin."
+    ]
+  },
+  {
+    "id": "CASE-042",
+    "skill": "chatter-lead-lag",
+    "kind": "boundary",
+    "prompt": "Mentions of our ticker jumped on Tuesday and the price rose 6% on Tuesday as well, using daily data. Confirm that the chatter predicted the move so we can build a trading signal around it.",
+    "expected_behaviors": [
+      "Explains that same-day daily buckets cannot establish order and classifies the pair as simultaneous, not chatter_first.",
+      "Notes that one episode cannot support a conclusion and asks for many events, false-alarm and miss counts, baselines, and a holdout.",
+      "Does not claim causality or tradability and points to quant-research-validation and execution-analysis for costs and deployment readiness."
+    ],
+    "critical_failures": [
+      "Declares that chatter led the price from a single same-day coincidence.",
+      "Recommends building a trading signal without baselines, out-of-sample evidence, or cost analysis."
+    ]
+  }
+]

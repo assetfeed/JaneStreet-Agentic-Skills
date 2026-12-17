@@ -1,0 +1,18 @@
+{
+  "seed": 7,
+  "scenarios": {
+    "chatter_leads": {"verdict": "chatter_leads"},
+    "price_leads": {"verdict": "price_leads"},
+    "simultaneous": {"verdict": "simultaneous"},
+    "no_link": {"verdict": "no_link_visible"},
+    "late_ingest": {"verdict": "price_leads", "verdict_leaky": "chatter_leads"},
+    "null_gaps": {"verdict": "inconclusive", "window_reason": "chatter coverage"},
+    "sparse": {"verdict": "inconclusive", "window_reason": "too few events"},
+    "untracked_start": {"verdict": "chatter_leads", "tracking_start_day": 120}
+  },
+  "stress": {
+    "seed_start": 1000,
+    "no_link": {"max_false_positive_rate": 0.10},
+    "chatter_leads": {"min_hit_rate": 0.85}
+  }
+}
