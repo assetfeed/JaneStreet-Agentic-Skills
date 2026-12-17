@@ -33,6 +33,7 @@ MIN_EPISODES = 8        # evaluable episodes needed per series
 COVERAGE_MIN = 0.75     # share of valid chatter days needed to call an unmatched price episode a miss
 INCONCLUSIVE_SHARE = 0.30
 ALPHA = 0.05
+LINK_VERDICTS = frozenset({"chatter_leads", "price_leads", "simultaneous"})
 
 
 class InputError(ValueError):
@@ -66,6 +67,9 @@ class Params:
             raise InputError("holdout_frac must be between 0.05 and 0.7")
         if self.placebo_n < 19:
             raise InputError("placebo_n must be at least 19")
+        if self.assume_lag_days is not None and self.assume_lag_days < 0:
+            raise InputError("assume_lag_days must be 0 or more: a negative lag would make a value "
+                             "visible before the day it describes")
         return self
 
 
@@ -117,8 +121,8 @@ def load_prices(path: str) -> list[dict[str, Any]]:
                 close = float(line["close"])
             except ValueError as exc:
                 raise InputError(f"{where}: close must be a number") from exc
-            if close <= 0:
-                raise InputError(f"{where}: close must be positive")
+            if not math.isfinite(close) or close <= 0:
+                raise InputError(f"{where}: close must be a finite positive number, got {line['close']!r}")
             rows.append({"date": _parse_date(line["date"], where), "close": close})
     rows.sort(key=lambda r: r["date"])
     return rows
@@ -168,10 +172,11 @@ class VintageIndex:
         i = bisect.bisect_right(seen, as_of)
         return self._counts[day][i - 1] if i else None
 
-    def latest_valid_days(self, tracking_start: date | None) -> set[date]:
-        """Days with a known value in the final view (retrospective; used for coverage only)."""
-        return {d for d, counts in self._counts.items()
-                if counts[-1] is not None and (tracking_start is None or d >= tracking_start)}
+    def is_known(self, day: date, as_of: date, tracking_start: date | None) -> bool:
+        """True if `day` had a non-null value visible at `as_of` and lies inside the tracked period."""
+        if tracking_start is not None and day < tracking_start:
+            return False
+        return self.value_at(day, as_of) is not None
 
 
 # ---------------------------------------------------------------- event detection
@@ -306,10 +311,14 @@ def sign_test_p(a: int, b: int) -> float:
     return min(1.0, 2 * tail)
 
 
+def _observed(onsets: Sequence[int], seg: Segment, window: int) -> list[int]:
+    """Sorted onsets whose +-window span is fully inside the segment."""
+    return sorted(k for k in onsets if not censored(k, seg, window))
+
+
 def _count_valid_pairs(price_on: Sequence[int], chat_on: Sequence[int], seg: Segment, window: int) -> int:
-    chat = sorted(chat_on)
-    return sum(1 for i, j in match_episodes(price_on, chat, window)
-               if not censored(price_on[i], seg, window) and not censored(chat[j], seg, window))
+    """Matched pairs among fully observed onsets; censored ones are removed before matching."""
+    return len(match_episodes(_observed(price_on, seg, window), _observed(chat_on, seg, window), window))
 
 
 def placebo_shifts(seg: Segment, wmax: int, n: int, rng: random.Random) -> list[int] | None:
@@ -345,32 +354,32 @@ def _rate(num: int, den: int) -> float | None:
 
 def evaluate_window(price_on: Sequence[int], chat_on: Sequence[int], seg: Segment, window: int,
                     coverage: Callable[[int, int], float], shifts: Sequence[int] | None) -> dict[str, Any]:
-    """Match episodes for one window and return counts, baselines and the (unrefined) statistics."""
-    chat = sorted(chat_on)
-    pairs = match_episodes(price_on, chat, window)
+    """Match episodes for one window and return counts, baselines and the (unrefined) statistics.
+
+    Onsets whose +-window span is cut by the segment edge are removed from both lists before matching,
+    so a censored event can never take the partner of a fully observed one.
+    """
+    p_ok = _observed(price_on, seg, window)
+    c_ok = _observed(chat_on, seg, window)
+    pairs = match_episodes(p_ok, c_ok, window)
     out = {"window": window, "matched": 0, "chatter_first": 0, "price_first": 0, "simultaneous": 0,
            "inconclusive": 0, "miss": 0, "false_alarm": 0}
     matched_p = {i for i, _ in pairs}
     matched_c = {j for _, j in pairs}
     for i, j in pairs:
-        p, c = price_on[i], chat[j]
-        if censored(p, seg, window) or censored(c, seg, window):
-            continue  # a partner is cut by the segment edge: drop the whole pair
         out["matched"] += 1
-        lag = c - p
+        lag = c_ok[j] - p_ok[i]
         out["chatter_first" if lag < 0 else "simultaneous" if lag == 0 else "price_first"] += 1
-    for i, p in enumerate(price_on):
-        if i not in matched_p and not censored(p, seg, window):
+    for i, p in enumerate(p_ok):
+        if i not in matched_p:
             out["miss" if coverage(p, window) >= COVERAGE_MIN else "inconclusive"] += 1
-    for j, c in enumerate(chat):
-        if j not in matched_c and not censored(c, seg, window):
+    for j in range(len(c_ok)):
+        if j not in matched_c:
             out["false_alarm"] += 1
     out["n_price_ep"] = out["matched"] + out["miss"] + out["inconclusive"]
     out["n_chatter_ep"] = out["matched"] + out["false_alarm"]
     out["p_sign"] = sign_test_p(out["chatter_first"], out["price_first"])
 
-    p_ok = [k for k in price_on if not censored(k, seg, window)]
-    c_ok = [k for k in chat if not censored(k, seg, window)]
     bars = range(seg.start, seg.end - window + 1)
     base = _rate(sum(_has_onset_after(price_on, k, window) for k in bars), len(bars))
     hit = _rate(sum(_has_onset_after(price_on, k, window) for k in c_ok), len(c_ok))
@@ -405,6 +414,15 @@ def window_verdict(stats: dict[str, Any], alpha: float, has_shifts: bool) -> tup
         cf, pf = stats["chatter_first"], stats["price_first"]
         return ("chatter_leads" if cf > pf else "price_leads"), f"sign test {cf} vs {pf}"
     return "inconclusive", "link present, order unresolved"
+
+
+def windows_contradict(verdicts: Iterable[str]) -> bool:
+    """True if the windows assert different links among chatter_leads, price_leads and simultaneous.
+
+    `no_link_visible` at a narrow window does not contradict a lead found at a wider one: a window caps
+    the lag it can see, so a lag of 3 bars is invisible at window 1. `inconclusive` says nothing.
+    """
+    return len({v for v in verdicts if v in LINK_VERDICTS}) > 1
 
 
 # ---------------------------------------------------------------- analysis driver
@@ -445,7 +463,7 @@ def _segment_result(price_on: Sequence[int], chat_on: Sequence[int], seg: Segmen
 def _caveats(mode: str, rows: Sequence[dict[str, Any]], p: Params) -> list[str]:
     notes = ["Daily bars: ordering inside one bar cannot be resolved; same-bar onsets count as simultaneous.",
              "Verdicts describe timing association in this sample only; a lead is not a causal or tradable claim.",
-             "Final chatter values are used only for coverage bookkeeping; every event uses first_seen-visible data."]
+             "Events and coverage use only values visible by their first_seen; later revisions and backfills never count."]
     if mode == "leaky":
         notes.insert(0, LEAKY_HEADER)
     if mode == "approximate_pit":
@@ -472,15 +490,20 @@ def analyze(chatter_rows: Sequence[dict[str, Any]], price_rows: Sequence[dict[st
     prices = sorted(price_rows, key=lambda r: r["date"])
     if len(prices) < 100:
         raise InputError("need at least 100 price bars")
+    for r in prices:
+        close = r["close"]
+        if isinstance(close, bool) or not isinstance(close, (int, float)) or not math.isfinite(close) or close <= 0:
+            raise InputError(f"price bar {r['date']}: close must be a finite positive number, got {close!r}")
     bar_dates = [r["date"] for r in prices]
     closes = [r["close"] for r in prices]
     index = VintageIndex(rows)
-    valid_days = index.latest_valid_days(p.tracking_start)
 
     def coverage(bar: int, window: int) -> float:
+        """Share of days in bar+-window with a value visible when the window closes (not the final value)."""
         d0, d1 = bar_dates[max(0, bar - window)], bar_dates[min(len(bar_dates) - 1, bar + window)]
         span = (d1 - d0).days + 1
-        return sum((d0 + timedelta(days=k)) in valid_days for k in range(span)) / span
+        known = sum(index.is_known(d0 + timedelta(days=k), d1, p.tracking_start) for k in range(span))
+        return known / span
 
     price_events = detect_price_events(closes, p.price_z)
     chat_events = detect_chatter_events(index, p)
@@ -499,11 +522,10 @@ def analyze(chatter_rows: Sequence[dict[str, Any]], price_rows: Sequence[dict[st
     dev_alpha = ALPHA / len(p.windows)
     dev_stats = _segment_result(price_on, chat_on, dev_seg, p.windows, coverage, dev_alpha, p)
 
-    verdicts = {s["verdict"] for s in dev_stats}
     usable = [s for s in dev_stats if s["verdict"] != "inconclusive"]
     selected = None
     holdout: dict[str, Any] | None = None
-    if {"chatter_leads", "price_leads"} <= verdicts:
+    if windows_contradict(s["verdict"] for s in dev_stats):
         verdict, reason = "inconclusive", "contradictory across windows"
     elif not usable:
         verdict, reason = "inconclusive", "every window is inconclusive on the development segment"

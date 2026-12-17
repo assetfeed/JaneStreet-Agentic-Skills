@@ -57,31 +57,35 @@ Errors come with `success: false` and an `error` object with a `message`. The HT
 
 ## Append a pull to chatter.csv
 
-Standard library only. It takes a saved `kind=mentions` response and the CSV to append to, drops the current UTC day, and stamps every row with today's date as `first_seen`:
+Standard library only. It takes a saved `kind=mentions` response and the CSV to append to. Every row gets the **pull date** (the UTC day the data was fetched) as `first_seen`, and the pull day itself is left out because that UTC day was still open when the data was fetched. The pull date is not the day you run this script: it is the UTC date of the raw file's last-modified time, which is when the pull was saved, or a date you pass as the third argument:
 
 ```python
 import csv, json, pathlib, sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 raw, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 payload = json.loads(raw.read_text(encoding="utf-8-sig"))
 if not payload.get("success"):
     sys.exit(f"API error: {payload.get('error')}")
 
-today = datetime.now(timezone.utc).date().isoformat()
+if len(sys.argv) > 3:
+    pulled = date.fromisoformat(sys.argv[3])  # explicit pull date, UTC; a malformed date stops the script
+else:
+    pulled = datetime.fromtimestamp(raw.stat().st_mtime, timezone.utc).date()
+stamp = pulled.isoformat()
 is_new = not out.exists()
 with out.open("a", newline="", encoding="utf-8") as fh:
     writer = csv.writer(fh)
     if is_new:
         writer.writerow(["date", "count", "first_seen"])
     for row in payload["data"]["series"]:
-        if row["date"] >= today:
-            continue  # this UTC day is still open
+        if row["date"] >= stamp:
+            continue  # the pull day was still open when the data was fetched
         value = row["value"]
-        writer.writerow([row["date"], "" if value is None else value, today])
+        writer.writerow([row["date"], "" if value is None else value, stamp])
 ```
 
-Run it once per pull, for example `python append_pull.py raw_pull.json chatter.csv`.
+Run it once per pull, for example `python append_pull.py raw_pull.json chatter.csv`. If the raw file was copied, re-downloaded or touched after the pull, its file time is no longer the pull date: pass the real date, for example `python append_pull.py raw_pull.json chatter.csv 2026-01-05`.
 
 ## Mapping notes
 

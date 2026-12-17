@@ -10,12 +10,16 @@ Prints PASS/FAIL per check and exits 1 if any check fails. Standard library only
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
+import os
+import re
+import subprocess
 import sys
 import tempfile
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -119,6 +123,116 @@ def input_checks(chk: Checker, seed: int) -> None:
               and same["verdict"] == direct["verdict"] and same["windows"] == direct["windows"])
 
 
+def _rejects(fn: Any) -> bool:
+    """True if fn() raises InputError (any other outcome, including another exception, is False)."""
+    try:
+        fn()
+    except lead_lag.InputError:
+        return True
+    except Exception:  # noqa: BLE001 - a crash is not a clear input error
+        return False
+    return False
+
+
+def review_checks(chk: Checker, seed: int) -> None:
+    """Regression checks for input validation, edge censoring, point-in-time coverage and the adapter."""
+    chatter, prices, _ = synth.generate("chatter_leads", seed)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for bad in ("nan", "inf", "-inf"):
+            path = Path(tmp) / "prices.csv"
+            path.write_text(f"date,close\n2024-01-01,{bad}\n2024-01-02,10\n", encoding="utf-8")
+            chk.check(f"load_prices: close '{bad}' is rejected with a clear error",
+                      _rejects(lambda: lead_lag.load_prices(str(path))))
+    for bad in (math.nan, math.inf, -math.inf):
+        broken = [dict(r) for r in prices]
+        broken[50]["close"] = bad
+        chk.check(f"analyze: non-finite close {bad} is rejected with InputError",
+                  _rejects(lambda: lead_lag.analyze(chatter, broken)))
+
+    # Segment 0..99, window 5: price onset 4 is cut by the start edge. It must not take chatter onset 8
+    # away from the fully observed price onset 13.
+    seg, window = lead_lag.Segment(0, 99), 5
+    stats = lead_lag.evaluate_window([4, 13], [8], seg, window, lambda b, w: 1.0, None)
+    chk.check("edge censoring: a censored price onset does not take the partner of an observed one",
+              stats["matched"] == 1 and stats["miss"] == 0 and stats["n_price_ep"] == 1,
+              f"matched {stats['matched']}, miss {stats['miss']}, n_price_ep {stats['n_price_ep']}")
+    stats = lead_lag.evaluate_window([6], [4, 9], seg, window, lambda b, w: 1.0, None)
+    chk.check("edge censoring: a censored chatter onset does not take the partner of an observed one",
+              stats["matched"] == 1 and stats["false_alarm"] == 0 and stats["n_chatter_ep"] == 1,
+              f"matched {stats['matched']}, false_alarm {stats['false_alarm']}")
+    chk.check("edge censoring: _count_valid_pairs filters before matching",
+              lead_lag._count_valid_pairs([4, 13], [8], seg, window) == 1)
+
+    bare = [{"date": r["date"], "count": r["count"], "first_seen": None} for r in chatter]
+    chk.check("assume_lag_days: negative lag is rejected", _rejects(lambda: lead_lag.analyze(bare, prices, assume_lag_days=-3)))
+    chk.check("assume_lag_days: zero is still allowed",
+              lead_lag.analyze(bare, prices, assume_lag_days=0)["mode"] == "approximate_pit")
+
+    # Every day is null when first seen and backfilled 40 days later: at the time of each price episode
+    # the chatter around it was unknown, so no episode may be called a miss.
+    backfilled = []
+    for r in chatter:
+        backfilled.append({"date": r["date"], "count": None, "first_seen": r["date"]})
+        backfilled.append({"date": r["date"], "count": r["count"], "first_seen": r["date"] + timedelta(days=40)})
+    res = lead_lag.analyze(backfilled, prices)
+    miss, inc = window_sum(res, "miss"), window_sum(res, "inconclusive")
+    chk.check("coverage uses data visible at the time: later backfill does not turn unknown into a miss",
+              miss == 0 and inc > 0, f"miss {miss}, inconclusive {inc}")
+
+    contradiction_checks(chk)
+    adapter_checks(chk)
+
+
+def contradiction_checks(chk: Checker) -> None:
+    """Windows that assert different links contradict each other; a narrow window seeing nothing does not."""
+    contradict = lead_lag.windows_contradict
+    chk.check("windows: chatter_leads vs price_leads contradict", contradict(["chatter_leads", "price_leads", "inconclusive"]))
+    chk.check("windows: chatter_leads vs simultaneous contradict", contradict(["inconclusive", "chatter_leads", "simultaneous"]))
+    chk.check("windows: price_leads vs simultaneous contradict", contradict(["price_leads", "simultaneous"]))
+    chk.check("windows: one link verdict plus inconclusive is not a contradiction",
+              not contradict(["inconclusive", "chatter_leads", "chatter_leads"]) and not contradict(["simultaneous"]))
+    chk.check("windows: a lead at a wider window with no_link_visible at a narrower one is not a contradiction "
+              "(the narrow window cannot see the lag)",
+              not contradict(["no_link_visible", "chatter_leads", "chatter_leads", "inconclusive"])
+              and not contradict(["no_link_visible", "inconclusive"]))
+
+
+def _adapter_snippet() -> str:
+    text = (HERE.parent / "references" / "assetfeed-adapter.md").read_text(encoding="utf-8")
+    match = re.search(r"```python\n(import csv.*?)```", text, re.S)
+    if match is None:
+        raise SystemExit("assetfeed-adapter.md: append snippet not found")
+    return match.group(1)
+
+
+def adapter_checks(chk: Checker) -> None:
+    """The documented append snippet stamps the pull date and drops the day that was still open then."""
+    series = [{"date": d, "value": v} for d, v in (("2026-01-03", 10), ("2026-01-04", None), ("2026-01-05", 12))]
+    payload = json.dumps({"success": True, "data": {"series": series}})
+    pulled = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc).timestamp()   # long before this test runs
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as work:
+        script = Path(work) / "append_pull.py"
+        script.write_text(_adapter_snippet(), encoding="utf-8")
+        raw = Path(tmp) / "raw_pull.json"
+        raw.write_text(payload, encoding="utf-8")
+        os.utime(raw, (pulled, pulled))
+        out = Path(tmp) / "chatter.csv"
+        subprocess.run([sys.executable, "-I", str(script), str(raw), str(out)], check=True)
+        got = [(r["date"], r["count"], r["first_seen"]) for r in csv.DictReader(out.open(encoding="utf-8"))]
+        want = [("2026-01-03", "10", "2026-01-05"), ("2026-01-04", "", "2026-01-05")]
+        chk.check("adapter: first_seen is the pull date (file time), not the processing date; open day dropped",
+                  got == want, str(got))
+        out2 = Path(tmp) / "chatter2.csv"
+        subprocess.run([sys.executable, "-I", str(script), str(raw), str(out2), "2026-01-04"], check=True)
+        got2 = [(r["date"], r["count"], r["first_seen"]) for r in csv.DictReader(out2.open(encoding="utf-8"))]
+        chk.check("adapter: an explicit pull date overrides the file time",
+                  got2 == [("2026-01-03", "10", "2026-01-04")], str(got2))
+        bad = subprocess.run([sys.executable, "-I", str(script), str(raw), str(Path(tmp) / "c3.csv"), "not-a-date"],
+                             capture_output=True, text=True)
+        chk.check("adapter: a malformed pull date is refused", bad.returncode != 0)
+
+
 # ---------------------------------------------------------------- scenarios
 
 def scenario_checks(chk: Checker, expected: dict[str, Any], out_dir: Path | None) -> None:
@@ -190,6 +304,7 @@ def main() -> int:
     chk, t0 = Checker(), time.time()
     unit_checks(chk)
     input_checks(chk, expected["seed"])
+    review_checks(chk, expected["seed"])
     scenario_checks(chk, expected, Path(a.out) if a.out else None)
     if a.stress > 0:
         stress_checks(chk, expected, a.stress)

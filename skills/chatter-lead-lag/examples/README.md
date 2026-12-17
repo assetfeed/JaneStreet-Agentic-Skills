@@ -74,9 +74,10 @@ date,count,first_seen
   became available to you (on or after `date`). Several rows per date are vintages; the point-in-time view at
   time `t` takes, per date, the latest vintage with `first_seen <= t`.
 - Without a `first_seen` column the analyzer refuses to run unless `--assume-lag-days N` is given; it then uses
-  `first_seen = date + N` and labels the result `approximate_pit`.
+  `first_seen = date + N` and labels the result `approximate_pit`. `N` must be 0 or more.
 
-`prices.csv` - daily closes of your own price source, trading days only:
+`prices.csv` - daily closes of your own price source, trading days only. Each close must be a finite positive
+number; NaN and infinite values are rejected with an error:
 
 ```
 date,close
