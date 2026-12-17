@@ -101,10 +101,11 @@ Run it once per pull, for example `python append_pull.py raw_pull.json chatter.c
 3. **Past values can change.** Recent days are refreshed often and older days can be corrected later, so a historical pull cannot reconstruct what was visible on the day. `first_seen` must therefore come from your own daily snapshots (store each day's pull with its pull date as `first_seen`), or be approximated with `--assume-lag-days 3` or more. Results from an assumed lag are labelled approximate PIT.
 4. **0 mentions can mean "not tracked yet".** It can also mean nobody talked. Use `--tracking-start DATE` for days before tracking began; never treat them as true zeros.
 5. **A null in `index` means too few posts that day.** It is not neutral and not zero.
-6. **A free key returns only 7 days.** That is far too short for this research: the bundled method needs on the order of hundreds of days (baselines of at least 60 days plus dozens of events). Use a free key only to test connectivity and response shape.
-7. **The longest of these windows is 365 days**, about one year. Plan the event count accordingly. A year can easily give too few price episodes to conclude anything; when it does, the correct verdict is `inconclusive`, and building your own snapshot history over time is the way to get more.
+6. **History depth and freshness depend on the plan.** How many days a key can request and how recent the latest day is vary by plan; see https://assetfeed.com/docs/market-data for the current rules. The bundled method needs on the order of hundreds of days (baselines of at least 60 days plus dozens of events), so check what your key returns before you plan a study. If it returns only a short history, use it to test connectivity and response shape, not to draw conclusions.
+7. **The longest request window is 365 days**, about one year. Plan the event count accordingly. A year can easily give too few price episodes to conclude anything; when it does, the correct verdict is `inconclusive`, and building your own snapshot history over time is the way to get more.
 8. **Bring your own prices.** This adapter reads discussion counts only. Make sure dates, time zone, and the session calendar line up with the chatter buckets.
-9. **A free key sees data with a 24-hour delay.** The latest days you get on such a key are older than what a key with a shorter delay sees.
+9. **Freshness is part of the data.** If your key's latest day lags behind today, that lag is in every pull; record the pull date as `first_seen` as described below and do not assume a day was visible earlier than the pull that first returned it.
+10. **Daily totals only, no individual news items.** The adapter and the bundled code work on one aggregate number per day. They do not load individual news items or the time each was published or received.
 
 ## Snapshot recipe
 

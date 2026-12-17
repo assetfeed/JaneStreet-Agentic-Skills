@@ -10,7 +10,9 @@ Prints PASS/FAIL per check and exits 1 if any check fails. Standard library only
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
+import io
 import json
 import math
 import os
@@ -180,8 +182,99 @@ def review_checks(chk: Checker, seed: int) -> None:
     chk.check("coverage uses data visible at the time: later backfill does not turn unknown into a miss",
               miss == 0 and inc > 0, f"miss {miss}, inconclusive {inc}")
 
+    tie_checks(chk)
+    parameter_checks(chk, chatter, prices)
+    duplicate_price_checks(chk, chatter, prices)
     contradiction_checks(chk)
     adapter_checks(chk)
+
+
+def tie_checks(chk: Checker) -> None:
+    """Equal-distance partners are ambiguous: the sign of the lag must not decide the direction."""
+    seg, window = lead_lag.Segment(0, 99), 5
+    free = lambda b, w: 1.0  # noqa: E731 - full coverage, irrelevant here
+
+    def counts(price_on: list[int], chat_on: list[int]) -> tuple[int, int, int, int, int, int]:
+        s = lead_lag.evaluate_window(price_on, chat_on, seg, window, free, None)
+        return (s["matched"], s["ambiguous"], s["chatter_first"], s["price_first"], s["false_alarm"], s["miss"])
+
+    # One price onset, chatter 2 bars before and 2 bars after: one match, direction not counted, one false alarm.
+    chk.check("ties: chatter at -2 and +2 around a price onset is matched but ambiguous, not chatter_first",
+              counts([40], [38, 42]) == (1, 1, 0, 0, 1, 0), str(counts([40], [38, 42])))
+    # Mirror image in time (x -> 99 - x): the result must be identical, so the code has no direction preference.
+    chk.check("ties: the time-reversed case gives the same counts",
+              counts([59], [57, 61]) == counts([40], [38, 42]))
+    # Same with the roles swapped: one chatter onset, price onsets 2 bars before and after.
+    chk.check("ties: one chatter onset between two price onsets 2 bars away is ambiguous too",
+              counts([38, 42], [40]) == (1, 1, 0, 0, 0, 1), str(counts([38, 42], [40])))
+    chk.check("ties: reversing that case gives the same counts", counts([57, 61], [59]) == counts([38, 42], [40]))
+    # A chain of equal distances (price 10 and 14 both 2 away from chatter 12; price 10 also 2 from chatter 8).
+    flagged = lead_lag.match_episodes_flagged([10, 14], [8, 12], 5)
+    chk.check("ties: a chain of equal-distance candidates flags every pair it decides",
+              len(flagged) == 2 and all(f for _, _, f in flagged), str(flagged))
+    # Different distances are not a tie: the nearer partner wins and keeps its direction.
+    chk.check("ties: unequal distances (2 vs 3) are not ambiguous", counts([40], [38, 43]) == (1, 0, 1, 0, 1, 0),
+              str(counts([40], [38, 43])))
+    chk.check("ties: a lone match keeps its direction",
+              counts([40], [43]) == (1, 0, 0, 1, 0, 0) and counts([40], [40]) == (1, 0, 0, 0, 0, 0))
+    chk.check("ties: match_episodes keeps returning plain (price, chatter) pairs",
+              lead_lag.match_episodes([40], [38, 42], 5) == [(0, 0)])
+
+
+def parameter_checks(chk: Checker, chatter: list[dict[str, Any]], prices: list[dict[str, Any]]) -> None:
+    """price_z, chatter_z, min_count and merge_gap are validated with errors that name the parameter."""
+
+    def refused(name: str, value: Any) -> bool:
+        try:
+            lead_lag.analyze(chatter, prices, **{name: value})
+        except lead_lag.InputError as exc:
+            return name in str(exc)
+        except Exception:  # noqa: BLE001 - a crash is not a clear input error
+            return False
+        return False
+
+    for name in ("price_z", "chatter_z"):
+        bad = [0, 0.0, -1.5, math.nan, math.inf, -math.inf, "3", None, True]
+        chk.check(f"{name}: zero, negative, NaN, infinite, non-numeric and boolean values are rejected by name",
+                  all(refused(name, v) for v in bad), str([v for v in bad if not refused(name, v)]))
+    bad = [0, -1, 2.5, "5", None, True]
+    chk.check("min_count: zero, negative, fractional, non-numeric and boolean values are rejected by name",
+              all(refused("min_count", v) for v in bad), str([v for v in bad if not refused("min_count", v)]))
+    bad = [-1, 11, 2.5, "2", None, True]
+    chk.check("merge_gap: negative, above the longest window, fractional, non-numeric and boolean are rejected",
+              all(refused("merge_gap", v) for v in bad), str([v for v in bad if not refused("merge_gap", v)]))
+    chk.check("merge_gap: the bound follows the windows (11 is fine with a window of 12)",
+              lead_lag.analyze(chatter, prices, windows=(1, 3, 12), merge_gap=11)["parameters"]["merge_gap"] == 11)
+    chk.check("parameters: the smallest sensible values are accepted",
+              lead_lag.analyze(chatter, prices, price_z=0.5, chatter_z=1, min_count=1, merge_gap=0)
+              ["parameters"]["min_count"] == 1)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = synth.write_scenario(Path(tmp), chatter, prices, {"scenario": "cli_params"})
+        base = ["--chatter", str(folder / "chatter.csv"), "--prices", str(folder / "prices.csv")]
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            codes = [lead_lag.main(base + flags) for flags in
+                     (["--price-z", "0"], ["--chatter-z", "nan"], ["--min-count", "0"], ["--merge-gap", "-1"])]
+        chk.check("CLI: invalid parameters exit with code 2 and an error message",
+                  codes == [2, 2, 2, 2] and err.getvalue().count("error:") == 4, f"codes {codes}")
+
+
+def duplicate_price_checks(chk: Checker, chatter: list[dict[str, Any]], prices: list[dict[str, Any]]) -> None:
+    """A date that appears twice in the daily closes is rejected, in the CSV loader and in analyze()."""
+    twice = prices + [{"date": prices[10]["date"], "close": prices[10]["close"] * 1.01}]
+    chk.check("analyze: a duplicated price date is rejected with InputError", _rejects(lambda: lead_lag.analyze(chatter, twice)))
+    same = prices + [dict(prices[10])]
+    chk.check("analyze: an exact duplicate row is rejected too", _rejects(lambda: lead_lag.analyze(chatter, same)))
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "prices.csv"
+        path.write_text("date,close\n2024-01-02,10\n2024-01-03,11\n2024-01-02,10.5\n", encoding="utf-8")
+        try:
+            lead_lag.load_prices(str(path))
+            msg = ""
+        except lead_lag.InputError as exc:
+            msg = str(exc)
+        chk.check("load_prices: a duplicated date is rejected and the message names the date",
+                  "duplicate" in msg and "2024-01-02" in msg, msg)
 
 
 def contradiction_checks(chk: Checker) -> None:

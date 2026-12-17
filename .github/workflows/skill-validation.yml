@@ -24,3 +24,5 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Validate skill packages and evaluation cases
         run: python scripts/validate_skills.py
+      - name: Run chatter-lead-lag regression examples
+        run: python skills/chatter-lead-lag/examples/run_examples.py

@@ -6,6 +6,9 @@ Inputs (CSV, any source):
                                         several rows per date = vintages/revisions)
   prices.csv   date,close              (daily closes of your own price source)
 
+Scope: the code analyzes daily aggregate counts (one number per date, with the day it was first seen).
+It does not load individual news items or their publication or receipt times.
+
 Library API: analyze(chatter_rows, price_rows, **params) -> dict, load_chatter, load_prices, pit_view.
 CLI: python lead_lag.py --chatter chatter.csv --prices prices.csv [--json]
 Standard library only.
@@ -19,6 +22,7 @@ import json
 import math
 import random
 import sys
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from typing import Any, Callable, Iterable, Sequence
@@ -44,10 +48,10 @@ class InputError(ValueError):
 class Params:
     """Analysis parameters (CLI flags map 1:1 onto these fields)."""
 
-    price_z: float = 3.0
-    chatter_z: float = 3.0
-    min_count: int = 5
-    merge_gap: int = 2
+    price_z: float = 3.0      # finite, > 0
+    chatter_z: float = 3.0    # finite, > 0
+    min_count: int = 5        # whole number >= 1
+    merge_gap: int = 2        # whole number of bars, 0 .. longest window
     windows: tuple[int, ...] = (1, 3, 5, 10)
     holdout_frac: float = 0.4
     placebo_n: int = 500
@@ -63,6 +67,21 @@ class Params:
         self.windows = tuple(sorted({int(w) for w in self.windows}))
         if not self.windows or self.windows[0] < 1:
             raise InputError("windows must be positive integers")
+        for name in ("price_z", "chatter_z"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or value <= 0:
+                raise InputError(f"{name} must be a finite number greater than 0 (a z-score threshold), "
+                                 f"got {value!r}")
+            setattr(self, name, float(value))
+        if isinstance(self.min_count, bool) or not isinstance(self.min_count, int) or self.min_count < 1:
+            raise InputError(f"min_count must be a whole number of at least 1 (a chatter event needs at "
+                             f"least one mention), got {self.min_count!r}")
+        if isinstance(self.merge_gap, bool) or not isinstance(self.merge_gap, int) \
+                or not 0 <= self.merge_gap <= self.windows[-1]:
+            raise InputError(f"merge_gap must be a whole number of bars from 0 (no merging) up to the "
+                             f"longest window ({self.windows[-1]}): a larger gap would fuse episodes "
+                             f"further apart than the matching window, got {self.merge_gap!r}")
         if not 0.05 <= self.holdout_frac <= 0.7:
             raise InputError("holdout_frac must be between 0.05 and 0.7")
         if self.placebo_n < 19:
@@ -125,7 +144,16 @@ def load_prices(path: str) -> list[dict[str, Any]]:
                 raise InputError(f"{where}: close must be a finite positive number, got {line['close']!r}")
             rows.append({"date": _parse_date(line["date"], where), "close": close})
     rows.sort(key=lambda r: r["date"])
+    _reject_duplicate_dates(rows, path)
     return rows
+
+
+def _reject_duplicate_dates(rows: Sequence[dict[str, Any]], where: str) -> None:
+    """Daily closes must be unique per date: a repeated date has no defined close. rows must be date-sorted."""
+    for prev, cur in zip(rows, rows[1:]):
+        if prev["date"] == cur["date"]:
+            raise InputError(f"{where}: duplicate price date {cur['date'].isoformat()}; "
+                             "keep exactly one close per day")
 
 
 # ---------------------------------------------------------------- point-in-time view
@@ -273,28 +301,45 @@ class Segment:
         return self.end - self.start + 1
 
 
-def match_episodes(price_on: Sequence[int], chat_on: Sequence[int], window: int) -> list[tuple[int, int]]:
-    """One-to-one greedy matching, smallest |lag| first (ties: more negative lag first).
+def match_episodes_flagged(price_on: Sequence[int], chat_on: Sequence[int],
+                           window: int) -> list[tuple[int, int, bool]]:
+    """One-to-one greedy matching, smallest |lag| first; equal distances are flagged, not ranked by sign.
 
-    Returns (price_index, chatter_index) pairs; lag = chatter onset - price onset.
+    Returns (price_index, chatter_index, ambiguous) triples; lag = chatter onset - price onset, and
+    chatter_index points into sorted(chat_on).
+
+    A pair is ambiguous when, at its distance, another still-free candidate competes for the same price
+    or chatter onset (for example chatter at -2 and +2 around one price onset). Nothing in the data says
+    which partner is the right one, so the pair is still matched (matching counts do not depend on the
+    sign of the lag) but its direction must not be counted as chatter_first or price_first. Which of the
+    tied partners is taken is arbitrary (lowest indices first) and only decides which partner stays free.
     """
     chat = sorted(chat_on)
-    cands = []
+    by_distance: dict[int, list[tuple[int, int]]] = {}
     for i, p in enumerate(price_on):
         lo = bisect.bisect_left(chat, p - window)
         hi = bisect.bisect_right(chat, p + window)
         for j in range(lo, hi):
-            cands.append((abs(chat[j] - p), chat[j] - p, i, j))
-    cands.sort()
+            by_distance.setdefault(abs(chat[j] - p), []).append((i, j))
     used_p: set[int] = set()
     used_c: set[int] = set()
-    pairs = []
-    for _, _, i, j in cands:
-        if i not in used_p and j not in used_c:
+    out: list[tuple[int, int, bool]] = []
+    for dist in sorted(by_distance):
+        live = [(i, j) for i, j in by_distance[dist] if i not in used_p and j not in used_c]
+        rivals_p = Counter(i for i, _ in live)
+        rivals_c = Counter(j for _, j in live)
+        for i, j in sorted(live):
+            if i in used_p or j in used_c:
+                continue
             used_p.add(i)
             used_c.add(j)
-            pairs.append((i, j))
-    return pairs
+            out.append((i, j, rivals_p[i] > 1 or rivals_c[j] > 1))
+    return out
+
+
+def match_episodes(price_on: Sequence[int], chat_on: Sequence[int], window: int) -> list[tuple[int, int]]:
+    """Same matching as match_episodes_flagged, as (price_index, chatter_index) pairs only."""
+    return [(i, j) for i, j, _ in match_episodes_flagged(price_on, chat_on, window)]
 
 
 def censored(k: int, seg: Segment, window: int) -> bool:
@@ -361,15 +406,18 @@ def evaluate_window(price_on: Sequence[int], chat_on: Sequence[int], seg: Segmen
     """
     p_ok = _observed(price_on, seg, window)
     c_ok = _observed(chat_on, seg, window)
-    pairs = match_episodes(p_ok, c_ok, window)
+    pairs = match_episodes_flagged(p_ok, c_ok, window)
     out = {"window": window, "matched": 0, "chatter_first": 0, "price_first": 0, "simultaneous": 0,
-           "inconclusive": 0, "miss": 0, "false_alarm": 0}
-    matched_p = {i for i, _ in pairs}
-    matched_c = {j for _, j in pairs}
-    for i, j in pairs:
+           "ambiguous": 0, "inconclusive": 0, "miss": 0, "false_alarm": 0}
+    matched_p = {i for i, _, _ in pairs}
+    matched_c = {j for _, j, _ in pairs}
+    for i, j, tied in pairs:
         out["matched"] += 1
         lag = c_ok[j] - p_ok[i]
-        out["chatter_first" if lag < 0 else "simultaneous" if lag == 0 else "price_first"] += 1
+        if tied:  # equal-distance rivals on both sides: the direction is not evidence either way
+            out["ambiguous"] += 1
+        else:
+            out["chatter_first" if lag < 0 else "simultaneous" if lag == 0 else "price_first"] += 1
     for i, p in enumerate(p_ok):
         if i not in matched_p:
             out["miss" if coverage(p, window) >= COVERAGE_MIN else "inconclusive"] += 1
@@ -464,7 +512,10 @@ def _segment_result(price_on: Sequence[int], chat_on: Sequence[int], seg: Segmen
 def _caveats(mode: str, rows: Sequence[dict[str, Any]], p: Params) -> list[str]:
     notes = ["Daily bars: ordering inside one bar cannot be resolved; same-bar onsets count as simultaneous.",
              "Verdicts describe timing association in this sample only; a lead is not a causal or tradable claim.",
-             "Events and coverage use only values visible by their first_seen; later revisions and backfills never count."]
+             "Events and coverage use only values visible by their first_seen; a later revision or backfill counts "
+             "only from its own first_seen onward, never retroactively.",
+             "Input is daily aggregate counts per date: individual news items and their publication or "
+             "receipt times are not loaded, so no ordering by article time is tested."]
     if mode == "leaky":
         notes.insert(0, LEAKY_HEADER)
     if mode == "approximate_pit":
@@ -489,6 +540,7 @@ def analyze(chatter_rows: Sequence[dict[str, Any]], price_rows: Sequence[dict[st
     p = Params(**overrides).validated()
     rows, mode = _prepare_chatter(chatter_rows, p)
     prices = sorted(price_rows, key=lambda r: r["date"])
+    _reject_duplicate_dates(prices, "prices")
     if len(prices) < 100:
         raise InputError("need at least 100 price bars")
     for r in prices:
@@ -549,6 +601,12 @@ def analyze(chatter_rows: Sequence[dict[str, Any]], price_rows: Sequence[dict[st
         return {"bars": [seg.start, seg.end], "start_date": bar_dates[seg.start].isoformat() if seg.length > 0 else None,
                 "end_date": bar_dates[seg.end].isoformat() if seg.length > 0 else None}
 
+    caveats = _caveats(mode, rows, p)
+    if any(s["ambiguous"] for s in dev_stats) or (holdout is not None and holdout["ambiguous"]):
+        caveats.append("Some matched episodes had equally distant partners on both sides (for example chatter "
+                       "2 bars before and 2 bars after one price onset): they are counted as matched and "
+                       "ambiguous, never as chatter_first or price_first.")
+
     params = asdict(p)
     params["tracking_start"] = p.tracking_start.isoformat() if p.tracking_start else None
     params["windows"] = list(p.windows)
@@ -563,7 +621,7 @@ def analyze(chatter_rows: Sequence[dict[str, Any]], price_rows: Sequence[dict[st
         "holdout": ({**seg_info(hold_seg), "alpha": ALPHA, **holdout} if holdout else seg_info(hold_seg)),
         "verdict": verdict,
         "reason": reason,
-        "caveats": _caveats(mode, rows, p),
+        "caveats": caveats,
     }
 
 
@@ -580,11 +638,12 @@ def format_report(res: dict[str, Any]) -> str:
     d = res["dev"]
     lines.append(f"development bars {d['bars'][0]}-{d['bars'][1]} ({d['start_date']} .. {d['end_date']}), "
                  f"alpha per window {d['alpha_per_window']:.4f}")
-    lines.append("window matched chat_first price_first simul inconcl miss false_alarm p_link  p_sign  verdict")
+    lines.append("window matched chat_first price_first simul ambig inconcl miss false_alarm p_link  p_sign  verdict")
     for s in res["windows"]:
         pl = "   -  " if s["p_link"] is None else f"{s['p_link']:.4f}"
         lines.append(f"{s['window']:>6} {s['matched']:>7} {s['chatter_first']:>10} {s['price_first']:>11} "
-                     f"{s['simultaneous']:>5} {s['inconclusive']:>7} {s['miss']:>4} {s['false_alarm']:>11} "
+                     f"{s['simultaneous']:>5} {s['ambiguous']:>5} {s['inconclusive']:>7} {s['miss']:>4} "
+                     f"{s['false_alarm']:>11} "
                      f"{pl:>6} {s['p_sign']:.4f}  {s['verdict']} ({s['reason']})")
     sel = res["selected_window"]
     if sel is not None:

@@ -49,7 +49,17 @@ jump followed by a smaller echo the next day. Unless stated, a value is first se
 revised one afterwards; a baseline never uses a revision first seen later; a series with 30% null days gives the
 identical mean, std and z-score as the compact series with the same non-null values (and zero-filling would not);
 a missing `first_seen` column is refused unless `--assume-lag-days` is given (the run is then labelled
-`approximate_pit`); the CSV round trip keeps nulls as nulls.
+`approximate_pit`); the CSV round trip keeps nulls as nulls; a chatter onset 2 bars before and another 2 bars
+after one price onset is one `ambiguous` match, never `chatter_first` (equal distances are not ranked by the sign
+of the lag); `price_z`, `chatter_z`, `min_count` and `merge_gap` are validated and a duplicated price date is
+rejected.
+
+## Scope
+
+The code analyzes **daily aggregate counts**: one number per date, with the day it was first seen. It does not
+load individual news items or the time they were published or received, so it cannot test any order that depends
+on article-level timestamps. Later revisions and backfills of a day's count are used only from their own
+`first_seen` onward, never retroactively.
 
 ## Tuned generator parameters
 
@@ -77,7 +87,8 @@ date,count,first_seen
   `first_seen = date + N` and labels the result `approximate_pit`. `N` must be 0 or more.
 
 `prices.csv` - daily closes of your own price source, trading days only. Each close must be a finite positive
-number; NaN and infinite values are rejected with an error:
+number, and each date may appear only once (a repeated date is rejected with an error); NaN and infinite values
+are rejected with an error too:
 
 ```
 date,close
