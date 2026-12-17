@@ -419,8 +419,9 @@ def window_verdict(stats: dict[str, Any], alpha: float, has_shifts: bool) -> tup
 def windows_contradict(verdicts: Iterable[str]) -> bool:
     """True if the windows assert different links among chatter_leads, price_leads and simultaneous.
 
-    `no_link_visible` at a narrow window does not contradict a lead found at a wider one: a window caps
-    the lag it can see, so a lag of 3 bars is invisible at window 1. `inconclusive` says nothing.
+    `no_link_visible` in one window does not contradict a link found in another: a window that is too
+    short cannot see the lag, and in a window that is too wide chance matches hide it. `inconclusive`
+    says nothing.
     """
     return len({v for v in verdicts if v in LINK_VERDICTS}) > 1
 
