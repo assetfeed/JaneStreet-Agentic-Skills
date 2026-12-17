@@ -9,6 +9,9 @@ GET https://api.assetfeed.com/api/v2/get_chart_data?class=<class>&identifier=<id
 ```
 
 - Auth: header `X-Api-Token`.
+- `class`: `crypto`, `stock`, `etf`, `forex` or `commodity`.
+- `identifier`: a coin as symbol or slug (`BTC` or `bitcoin`, not `BTCUSDT`), a stock or ETF ticker (`AAPL`, `SPY`), a forex pair (`EUR-USD`), a commodity slug or ticker.
+- `days`: one of 3, 7, 14, 30, 90, 180, 365. How many of them a request may use depends on the key.
 - `kind=mentions`: count of discussion mentions per day.
 - `kind=index`: a sentiment-style index; values can be null.
 - The key must come from the environment variable `ASSETFEED_API_KEY`. Never write it to a file, a log, a committed output, or an example command with a literal key. If the variable is not set, ask the user once to set it; do not guess or fall back to anything else.
@@ -27,28 +30,77 @@ PowerShell:
 curl.exe -s -H "X-Api-Token: $env:ASSETFEED_API_KEY" "https://api.assetfeed.com/api/v2/get_chart_data?class=CLASS&identifier=IDENTIFIER&kind=mentions&days=365" -o raw_pull.json
 ```
 
-Write the output outside the repository. Inspect the response yourself: this document does not describe its JSON shape.
+Write the output outside the repository.
 
-## Mapping checklist (shape-agnostic)
+## Response
 
-Inspect the response, then map the returned daily series to the CSV columns the skill expects: `date,count,first_seen`.
+A successful answer (the values here are invented):
 
-- Find the field that holds the calendar day and convert it to an ISO date (`YYYY-MM-DD`) -> `date`.
-- Find the per-day mention value -> `count`. Leave `count` empty for a missing or null value; never write 0 for it.
-- Set `first_seen` to the date you pulled the data (see snapshot recipe), not to `date`.
-- Confirm the time zone the daily buckets use; do not assume it. Align it with your price calendar.
+```json
+{
+  "success": true,
+  "data": {
+    "asset": {"class": "crypto", "identifier": "bitcoin", "name": "Bitcoin"},
+    "kind": "mentions",
+    "unit": "mentions per day",
+    "days": 7,
+    "series": [
+      {"date": "2026-01-01", "value": 1200},
+      {"date": "2026-01-02", "value": 950}
+    ]
+  },
+  "meta": null
+}
+```
+
+Errors come with `success: false` and an `error` object with a `message`. The HTTP status is 401 for a missing or wrong key, 403 when `days` is longer than the key allows, 422 for an unknown asset or bad parameters, and 429 when the request limit is reached.
+
+## Append a pull to chatter.csv
+
+Standard library only. It takes a saved `kind=mentions` response and the CSV to append to, drops the current UTC day, and stamps every row with today's date as `first_seen`:
+
+```python
+import csv, json, pathlib, sys
+from datetime import datetime, timezone
+
+raw, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+payload = json.loads(raw.read_text(encoding="utf-8-sig"))
+if not payload.get("success"):
+    sys.exit(f"API error: {payload.get('error')}")
+
+today = datetime.now(timezone.utc).date().isoformat()
+is_new = not out.exists()
+with out.open("a", newline="", encoding="utf-8") as fh:
+    writer = csv.writer(fh)
+    if is_new:
+        writer.writerow(["date", "count", "first_seen"])
+    for row in payload["data"]["series"]:
+        if row["date"] >= today:
+            continue  # this UTC day is still open
+        value = row["value"]
+        writer.writerow([row["date"], "" if value is None else value, today])
+```
+
+Run it once per pull, for example `python append_pull.py raw_pull.json chatter.csv`.
+
+## Mapping notes
+
+- `data.series[].date` is a UTC calendar day -> `date`. Align it with your price calendar.
+- `data.series[].value` with `kind=mentions` -> `count`. Leave `count` empty for a missing or null value; never write 0 for it.
+- `first_seen` is the date you pulled the data (see the snapshot recipe), not `date`.
 - Keep days with no data out of the file or empty, rather than inventing rows.
 
 ## Limits and what they mean for this skill
 
 1. **Daily data only.** Intraday order cannot be resolved. Same-day chatter and price are `simultaneous`.
 2. **No publication time per row.** `published_at` is unavailable per row. Only the day bucket and our own `first_seen` are known.
-3. **The last 3 days are recomputed.** Recent values are provisional, and a historical pull cannot reconstruct what was visible on the day. `first_seen` must therefore come from your own daily snapshots (store each day's pull with its pull date as `first_seen`), or be approximated with `--assume-lag-days 3` or more. Results from an assumed lag are labelled approximate PIT.
+3. **Past values can change.** Recent days are refreshed often and older days can be corrected later, so a historical pull cannot reconstruct what was visible on the day. `first_seen` must therefore come from your own daily snapshots (store each day's pull with its pull date as `first_seen`), or be approximated with `--assume-lag-days 3` or more. Results from an assumed lag are labelled approximate PIT.
 4. **0 mentions can mean "not tracked yet".** It can also mean nobody talked. Use `--tracking-start DATE` for days before tracking began; never treat them as true zeros.
-5. **A null in `index` means no data.** It is not neutral and not zero.
+5. **A null in `index` means too few posts that day.** It is not neutral and not zero.
 6. **A free key returns only 7 days.** That is far too short for this research: the bundled method needs on the order of hundreds of days (baselines of at least 60 days plus dozens of events). Use a free key only to test connectivity and response shape.
-7. **The longest window is 365 days**, about one year. Plan the event count accordingly. A year can easily give too few price episodes to conclude anything; when it does, the correct verdict is `inconclusive`, and building your own snapshot history over time is the way to get more.
-8. **Prices are not provided.** Bring your own daily closes. Make sure dates, time zone, and the session calendar line up with the chatter buckets.
+7. **The longest of these windows is 365 days**, about one year. Plan the event count accordingly. A year can easily give too few price episodes to conclude anything; when it does, the correct verdict is `inconclusive`, and building your own snapshot history over time is the way to get more.
+8. **Bring your own prices.** This adapter reads discussion counts only. Make sure dates, time zone, and the session calendar line up with the chatter buckets.
+9. **A free key sees data with a 24-hour delay.** The latest days you get on such a key are older than what a key with a shorter delay sees.
 
 ## Snapshot recipe
 
