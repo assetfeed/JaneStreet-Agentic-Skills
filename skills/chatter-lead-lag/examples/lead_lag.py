@@ -3,13 +3,21 @@
 
 Inputs (CSV, any source):
   chatter.csv  date,count,first_seen   (empty count = null = unknown, never zero;
-                                        several rows per date = vintages/revisions)
+                                        several rows per date = vintages/revisions;
+                                        first_seen is YYYY-MM-DD or YYYY-MM-DDTHH:MM)
   prices.csv   date,close              (daily closes of your own price source)
 
-Scope: the code analyzes daily aggregate counts (one number per date, with the day it was first seen).
+Availability rule (one rule for every use of first_seen): a value is usable at the close of a price bar
+only if it was seen by then. A date-only first_seen has no time of day, so it is usable only from the
+NEXT price bar (an export made after the close must not look available on the same day). A first_seen with a
+time (exchange-local wall clock, no UTC offset) is compared with the bar close time (--bar-close, default
+16:00): at or before it the value is usable on that bar, after it only from the next bar.
+
+Scope: the code analyzes daily aggregate counts (one number per date, with when it was first seen).
 It does not load individual news items or their publication or receipt times.
 
-Library API: analyze(chatter_rows, price_rows, **params) -> dict, load_chatter, load_prices, pit_view.
+Library API: analyze(chatter_rows, price_rows, **params) -> dict, load_chatter, load_prices, pit_view,
+available_from.
 CLI: python lead_lag.py --chatter chatter.csv --prices prices.csv [--json]
 Standard library only.
 """
@@ -24,10 +32,11 @@ import random
 import sys
 from collections import Counter
 from dataclasses import asdict, dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any, Callable, Iterable, Sequence
 
 LEAKY_HEADER = "LEAKY (publication-time, final values): not valid evidence"
+DEFAULT_BAR_CLOSE = time(16, 0)  # exchange-local close of a price bar; see the availability rule above
 STD_FLOOR = 0.15        # floor on the log-count baseline std, avoids z blow-ups on flat series
 PRICE_LOOKBACK = 60     # trailing returns used for the price baseline
 MIN_PRIOR_RETURNS = 30  # returns needed before a price event can be declared
@@ -58,12 +67,21 @@ class Params:
     placebo_seed: int = 12345
     tracking_start: date | None = None
     assume_lag_days: int | None = None
+    bar_close: time = DEFAULT_BAR_CLOSE  # time of day a first_seen timestamp is compared with
     leaky: bool = False
 
     def validated(self) -> "Params":
         """Normalise and sanity-check the values."""
         if isinstance(self.tracking_start, str):
             self.tracking_start = date.fromisoformat(self.tracking_start)
+        if isinstance(self.bar_close, str):
+            try:
+                self.bar_close = time.fromisoformat(self.bar_close.strip())
+            except ValueError as exc:
+                raise InputError(f"bar_close must be a time of day such as 16:00, got {self.bar_close!r}") from exc
+        if not isinstance(self.bar_close, time) or self.bar_close.tzinfo is not None:
+            raise InputError(f"bar_close must be a time of day such as 16:00 (exchange-local, no UTC offset), "
+                             f"got {self.bar_close!r}")
         self.windows = tuple(sorted({int(w) for w in self.windows}))
         if not self.windows or self.windows[0] < 1:
             raise InputError("windows must be positive integers")
@@ -101,6 +119,24 @@ def _parse_date(text: str, where: str) -> date:
         raise InputError(f"{where}: bad ISO date {text!r}") from exc
 
 
+def _parse_seen(text: str, where: str) -> date | datetime:
+    """first_seen: a date (YYYY-MM-DD) or an exchange-local datetime without a UTC offset."""
+    text = text.strip()
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        pass
+    try:
+        seen = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise InputError(f"{where}: bad first_seen {text!r}; use YYYY-MM-DD or YYYY-MM-DDTHH:MM "
+                         "(exchange-local time, no UTC offset)") from exc
+    if seen.tzinfo is not None:
+        raise InputError(f"{where}: first_seen {text!r} carries a UTC offset; write the exchange-local wall-clock "
+                         "time without an offset so it can be compared with the bar close time (--bar-close)")
+    return seen
+
+
 def load_chatter(path: str) -> list[dict[str, Any]]:
     """Read chatter.csv. first_seen is None for every row when the column is absent."""
     with open(path, newline="", encoding="utf-8") as fh:
@@ -120,8 +156,8 @@ def load_chatter(path: str) -> list[dict[str, Any]]:
                 raise InputError(f"{where}: count must be an integer or empty") from exc
             if count is not None and count < 0:
                 raise InputError(f"{where}: negative count")
-            seen = _parse_date(line["first_seen"], where) if has_seen else None
-            if seen is not None and seen < day:
+            seen = _parse_seen(line["first_seen"], where) if has_seen else None
+            if seen is not None and (seen.date() if isinstance(seen, datetime) else seen) < day:
                 raise InputError(f"{where}: first_seen precedes date")
             rows.append({"date": day, "count": count, "first_seen": seen})
     return rows
@@ -158,42 +194,75 @@ def _reject_duplicate_dates(rows: Sequence[dict[str, Any]], where: str) -> None:
 
 # ---------------------------------------------------------------- point-in-time view
 
-def pit_view(vintages: Iterable[dict[str, Any]], as_of: date) -> dict[date, int | None]:
-    """Chatter as known at `as_of`: per date, the latest vintage with first_seen <= as_of.
+def available_from(first_seen: date | datetime, bar_close: time = DEFAULT_BAR_CLOSE) -> date:
+    """First calendar date whose bar close can use a value seen at `first_seen` (the availability rule).
 
+    A date-only first_seen carries no time of day, so the value is usable only from the next day's bar: an
+    export made after the close must not look available on the same day. A first_seen with a time (exchange-local,
+    no UTC offset) is compared with `bar_close`: at or before it the value is usable on that day's bar, after it
+    only from the next day's. A date that is not a trading day maps to the next bar by the usual date lookup.
+    """
+    if isinstance(first_seen, datetime):
+        if first_seen.tzinfo is not None:
+            raise InputError(f"first_seen {first_seen.isoformat()} carries a UTC offset; use exchange-local time")
+        day = first_seen.date()
+        return day if first_seen.time() <= bar_close else day + timedelta(days=1)
+    return first_seen + timedelta(days=1)
+
+
+def _seen_instant(first_seen: date | datetime) -> datetime:
+    """Ordering key between vintages: a date-only first_seen means 'some time that day', read as its end."""
+    if isinstance(first_seen, datetime):
+        return first_seen
+    return datetime.combine(first_seen, time.max)
+
+
+def pit_view(vintages: Iterable[dict[str, Any]], as_of: date,
+             bar_close: time = DEFAULT_BAR_CLOSE) -> dict[date, int | None]:
+    """Chatter as known at the close of bar `as_of`: per date, the latest vintage available by then.
+
+    A vintage is available on `available_from(first_seen, bar_close)`: a date-only first_seen counts from the
+    next day, a timestamp from its own day only if it is at or before `bar_close`.
     Dates with no vintage visible yet are absent; a visible null is kept as None.
     """
-    best: dict[date, dict[str, Any]] = {}
+    best: dict[date, tuple[tuple[date, datetime], dict[str, Any]]] = {}
     for v in vintages:
-        if v["first_seen"] <= as_of:
+        avail = available_from(v["first_seen"], bar_close)
+        if avail <= as_of:
+            key = (avail, _seen_instant(v["first_seen"]))
             cur = best.get(v["date"])
-            if cur is None or v["first_seen"] >= cur["first_seen"]:
-                best[v["date"]] = v
-    return {d: v["count"] for d, v in best.items()}
+            if cur is None or key >= cur[0]:
+                best[v["date"]] = (key, v)
+    return {d: v["count"] for d, (_, v) in best.items()}
 
 
 class VintageIndex:
-    """Fast per-date vintage lookup: value_at(day, t) = what we knew about `day` at time t."""
+    """Fast per-date vintage lookup: value_at(day, t) = what we knew about `day` at the close of bar t.
 
-    def __init__(self, rows: Sequence[dict[str, Any]]) -> None:
-        grouped: dict[date, list[tuple[date, int | None]]] = {}
+    Every vintage is keyed by the date it becomes available (`available_from`), not by its raw first_seen.
+    """
+
+    def __init__(self, rows: Sequence[dict[str, Any]], bar_close: time = DEFAULT_BAR_CLOSE) -> None:
+        grouped: dict[date, list[tuple[date, datetime, int | None]]] = {}
         for r in rows:
-            grouped.setdefault(r["date"], []).append((r["first_seen"], r["count"]))
+            grouped.setdefault(r["date"], []).append(
+                (available_from(r["first_seen"], bar_close), _seen_instant(r["first_seen"]), r["count"]))
         self._seen: dict[date, list[date]] = {}
         self._counts: dict[date, list[int | None]] = {}
         for d, items in grouped.items():
-            items.sort(key=lambda it: it[0])  # stable: file order breaks first_seen ties
+            items.sort(key=lambda it: it[:2])  # stable: file order breaks exact ties
             self._seen[d] = [it[0] for it in items]
-            self._counts[d] = [it[1] for it in items]
+            self._counts[d] = [it[2] for it in items]
 
     def days(self) -> list[date]:
         return sorted(self._seen)
 
     def vintages(self, day: date) -> list[tuple[date, int | None]]:
+        """(date the vintage becomes available, count) in availability order."""
         return list(zip(self._seen[day], self._counts[day]))
 
     def value_at(self, day: date, as_of: date) -> int | None:
-        """Count of `day` visible at `as_of`; None if unknown, null or not yet seen."""
+        """Count of `day` usable at the close of bar `as_of`; None if unknown, null or not yet available."""
         seen = self._seen.get(day)
         if not seen:
             return None
@@ -201,7 +270,7 @@ class VintageIndex:
         return self._counts[day][i - 1] if i else None
 
     def is_known(self, day: date, as_of: date, tracking_start: date | None) -> bool:
-        """True if `day` had a non-null value visible at `as_of` and lies inside the tracked period."""
+        """True if `day` had a non-null value usable at the close of bar `as_of` and lies inside the tracked period."""
         if tracking_start is not None and day < tracking_start:
             return False
         return self.value_at(day, as_of) is not None
@@ -221,7 +290,7 @@ def _mean_std(xs: Sequence[float]) -> tuple[float, float]:
 
 def baseline_stats(index: VintageIndex, day: date, as_of: date,
                    tracking_start: date | None) -> tuple[float, float, int]:
-    """Mean/std/count of log1p(count) over days day-60..day-1 as seen at `as_of`.
+    """Mean/std/count of log1p(count) over days day-60..day-1 as usable at the close of bar `as_of`.
 
     Null, missing and pre-tracking days are excluded, never treated as zero.
     """
@@ -245,21 +314,32 @@ def chatter_z(count: int, mean: float, std: float) -> float:
 def detect_chatter_events(index: VintageIndex, p: Params) -> list[tuple[date, date]]:
     """Return (effective_day, day) per chatter event, using only data visible at each vintage.
 
-    Each vintage of each day is judged against the baseline as seen when it first appeared;
-    the first triggering vintage wins and its first_seen is the effective day.
+    Each vintage of each day is judged against the baseline as seen when it became available;
+    the first triggering vintage wins and the date it became available (see `available_from`) is the
+    effective day: the event belongs to the first price bar on or after it.
     """
     events = []
     for day in index.days():
         if p.tracking_start is not None and day < p.tracking_start:
             continue
-        for seen, count in index.vintages(day):
+        for avail, count in index.vintages(day):
             if count is None or count < p.min_count:
                 continue
-            mean, std, n = baseline_stats(index, day, seen, p.tracking_start)
+            mean, std, n = baseline_stats(index, day, avail, p.tracking_start)
             if n >= MIN_BASELINE_DAYS and chatter_z(count, mean, std) >= p.chatter_z:
-                events.append((seen, day))
+                events.append((avail, day))
                 break
     return events
+
+
+def event_bars(events: Iterable[tuple[date, date]], bar_dates: Sequence[date]) -> list[int]:
+    """Bar index of each chatter event: the first bar on or after its effective day; later events are dropped."""
+    bars = []
+    for effective, _ in events:
+        b = bisect.bisect_left(bar_dates, effective)
+        if b < len(bar_dates):
+            bars.append(b)
+    return bars
 
 
 def detect_price_events(closes: Sequence[float], z_min: float) -> list[int]:
@@ -303,16 +383,24 @@ class Segment:
 
 def match_episodes_flagged(price_on: Sequence[int], chat_on: Sequence[int],
                            window: int) -> list[tuple[int, int, bool]]:
-    """One-to-one greedy matching, smallest |lag| first; equal distances are flagged, not ranked by sign.
+    """One-to-one greedy matching, smallest |lag| first; ties and what depends on them are flagged.
 
     Returns (price_index, chatter_index, ambiguous) triples; lag = chatter onset - price onset, and
     chatter_index points into sorted(chat_on).
 
-    A pair is ambiguous when, at its distance, another still-free candidate competes for the same price
-    or chatter onset (for example chatter at -2 and +2 around one price onset). Nothing in the data says
-    which partner is the right one, so the pair is still matched (matching counts do not depend on the
-    sign of the lag) but its direction must not be counted as chatter_first or price_first. Which of the
-    tied partners is taken is arbitrary (lowest indices first) and only decides which partner stays free.
+    A pair is ambiguous in two cases, and in both its direction must not be counted as chatter_first or
+    price_first (it is still matched, and matching counts do not depend on the sign of the lag):
+
+    * Tie: at its distance another still-free candidate competes for the same price or chatter onset (for
+      example chatter at -2 and +2 around one price onset). Nothing in the data says which partner is right.
+    * Dependent match: one of its onsets took part in such a tie at a shorter distance. Which partner the tie
+      took decides whether this onset is still free, so the existence or direction of this later pair rests on
+      the same arbitrary choice (price 40 and 44 tied for chatter 42; a later 44-49 pair exists only if 44
+      was not the one taken).
+
+    Which tied partner is taken still has to be chosen. The pair whose onsets have the fewest other free
+    candidates in the window goes first, so a tie does not needlessly strand a later partner (this also makes
+    the result the same when the series is mirrored in time); the lowest indices break what remains.
     """
     chat = sorted(chat_on)
     by_distance: dict[int, list[tuple[int, int]]] = {}
@@ -323,17 +411,35 @@ def match_episodes_flagged(price_on: Sequence[int], chat_on: Sequence[int],
             by_distance.setdefault(abs(chat[j] - p), []).append((i, j))
     used_p: set[int] = set()
     used_c: set[int] = set()
+    tainted_p: set[int] = set()  # onsets that took part in a tie: their availability is an arbitrary outcome
+    tainted_c: set[int] = set()
     out: list[tuple[int, int, bool]] = []
     for dist in sorted(by_distance):
         live = [(i, j) for i, j in by_distance[dist] if i not in used_p and j not in used_c]
+        if not live:
+            continue
         rivals_p = Counter(i for i, _ in live)
         rivals_c = Counter(j for _, j in live)
-        for i, j in sorted(live):
+        tied = {(i, j) for i, j in live if rivals_p[i] > 1 or rivals_c[j] > 1}
+        order = sorted(live)
+        if tied:
+            deg_p: Counter[int] = Counter()
+            deg_c: Counter[int] = Counter()
+            for edges in by_distance.values():
+                for i, j in edges:
+                    if i not in used_p and j not in used_c:
+                        deg_p[i] += 1
+                        deg_c[j] += 1
+            order = sorted(live, key=lambda e: (deg_p[e[0]] + deg_c[e[1]], e))
+        for i, j in order:
             if i in used_p or j in used_c:
                 continue
             used_p.add(i)
             used_c.add(j)
-            out.append((i, j, rivals_p[i] > 1 or rivals_c[j] > 1))
+            out.append((i, j, (i, j) in tied or i in tainted_p or j in tainted_c))
+        for i, j in tied:  # applied after the level: later distances depend on this tie
+            tainted_p.add(i)
+            tainted_c.add(j)
     return out
 
 
@@ -414,7 +520,7 @@ def evaluate_window(price_on: Sequence[int], chat_on: Sequence[int], seg: Segmen
     for i, j, tied in pairs:
         out["matched"] += 1
         lag = c_ok[j] - p_ok[i]
-        if tied:  # equal-distance rivals on both sides: the direction is not evidence either way
+        if tied:  # a tie, or a pair that depends on one: the direction is not evidence either way
             out["ambiguous"] += 1
         else:
             out["chatter_first" if lag < 0 else "simultaneous" if lag == 0 else "price_first"] += 1
@@ -482,9 +588,12 @@ def _prepare_chatter(rows: Sequence[dict[str, Any]], p: Params) -> tuple[list[di
         last: dict[date, dict[str, Any]] = {}
         for r in rows:
             cur = last.get(r["date"])
-            if cur is None or (r["first_seen"] or r["date"]) >= (cur["first_seen"] or cur["date"]):
+            if cur is None or _seen_instant(r["first_seen"] or r["date"]) >= _seen_instant(cur["first_seen"] or cur["date"]):
                 last[r["date"]] = r
-        return [{"date": d, "count": r["count"], "first_seen": d} for d, r in last.items()], "leaky"
+        # Deliberate look-ahead: the final value is stamped at the start of its own day, so it is usable on that
+        # day's bar whatever the bar close time is.
+        return [{"date": d, "count": r["count"], "first_seen": datetime.combine(d, time.min)}
+                for d, r in last.items()], "leaky"
     if any(r["first_seen"] is None for r in rows):
         if p.assume_lag_days is None:
             raise InputError("chatter has no first_seen column: refusing to guess publication lag; "
@@ -514,12 +623,16 @@ def _caveats(mode: str, rows: Sequence[dict[str, Any]], p: Params) -> list[str]:
              "Verdicts describe timing association in this sample only; a lead is not a causal or tradable claim.",
              "Events and coverage use only values visible by their first_seen; a later revision or backfill counts "
              "only from its own first_seen onward, never retroactively.",
+             "Availability rule: a date-only first_seen is usable only from the next price bar; a first_seen with a "
+             f"time is usable on its own bar if it is at or before the bar close ({p.bar_close.strftime('%H:%M')}), "
+             "otherwise from the next bar. An export made after the close never counts for that day's bar.",
              "Input is daily aggregate counts per date: individual news items and their publication or "
              "receipt times are not loaded, so no ordering by article time is tested."]
     if mode == "leaky":
         notes.insert(0, LEAKY_HEADER)
     if mode == "approximate_pit":
-        notes.insert(0, f"approximate PIT: first_seen assumed = date + {p.assume_lag_days} days, not observed")
+        notes.insert(0, f"approximate PIT: first_seen assumed = date + {p.assume_lag_days} days (date only, so usable "
+                        "from the next price bar), not observed")
     if any(r["count"] is None for r in rows):
         notes.append("Null days are unknown, not zero; they reduce coverage and are excluded from baselines.")
     by_day = sorted((r for r in rows if r["count"] is not None), key=lambda r: r["date"])
@@ -549,10 +662,10 @@ def analyze(chatter_rows: Sequence[dict[str, Any]], price_rows: Sequence[dict[st
             raise InputError(f"price bar {r['date']}: close must be a finite positive number, got {close!r}")
     bar_dates = [r["date"] for r in prices]
     closes = [r["close"] for r in prices]
-    index = VintageIndex(rows)
+    index = VintageIndex(rows, p.bar_close)
 
     def coverage(bar: int, window: int) -> float:
-        """Share of days in bar+-window with a value visible when the window closes (not the final value)."""
+        """Share of days in bar+-window with a value usable at the close of the window's last bar (not the final value)."""
         d0, d1 = bar_dates[max(0, bar - window)], bar_dates[min(len(bar_dates) - 1, bar + window)]
         span = (d1 - d0).days + 1
         known = sum(index.is_known(d0 + timedelta(days=k), d1, p.tracking_start) for k in range(span))
@@ -560,11 +673,7 @@ def analyze(chatter_rows: Sequence[dict[str, Any]], price_rows: Sequence[dict[st
 
     price_events = detect_price_events(closes, p.price_z)
     chat_events = detect_chatter_events(index, p)
-    chat_bars = []
-    for effective, _ in chat_events:
-        b = bisect.bisect_left(bar_dates, effective)
-        if b < len(bar_dates):  # events after the last bar are dropped
-            chat_bars.append(b)
+    chat_bars = event_bars(chat_events, bar_dates)
     price_on = episode_onsets(price_events, p.merge_gap)
     chat_on = episode_onsets(chat_bars, p.merge_gap)
 
@@ -604,11 +713,13 @@ def analyze(chatter_rows: Sequence[dict[str, Any]], price_rows: Sequence[dict[st
     caveats = _caveats(mode, rows, p)
     if any(s["ambiguous"] for s in dev_stats) or (holdout is not None and holdout["ambiguous"]):
         caveats.append("Some matched episodes had equally distant partners on both sides (for example chatter "
-                       "2 bars before and 2 bars after one price onset): they are counted as matched and "
-                       "ambiguous, never as chatter_first or price_first.")
+                       "2 bars before and 2 bars after one price onset), or depended on such a tie (a later pair "
+                       "that exists only if the tie went one way): they are counted as matched and ambiguous, "
+                       "never as chatter_first or price_first.")
 
     params = asdict(p)
     params["tracking_start"] = p.tracking_start.isoformat() if p.tracking_start else None
+    params["bar_close"] = p.bar_close.isoformat(timespec="minutes" if p.bar_close.second == 0 else "seconds")
     params["windows"] = list(p.windows)
     return {
         "mode": mode,
@@ -665,9 +776,13 @@ def format_report(res: dict[str, Any]) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point; exit code 2 on input errors, 0 otherwise."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--chatter", required=True, help="chatter.csv (date,count[,first_seen])")
+    ap.add_argument("--chatter", required=True, help="chatter.csv (date,count[,first_seen]); first_seen is "
+                    "YYYY-MM-DD (usable from the next bar) or YYYY-MM-DDTHH:MM exchange-local (compared with --bar-close)")
     ap.add_argument("--prices", required=True, help="prices.csv (date,close)")
-    ap.add_argument("--assume-lag-days", type=int, help="only if first_seen is absent: first_seen = date + N")
+    ap.add_argument("--bar-close", default="16:00", help="HH:MM exchange-local close of a price bar; a first_seen "
+                    "time at or before it counts for that day's bar, a later one for the next bar (default 16:00)")
+    ap.add_argument("--assume-lag-days", type=int, help="only if first_seen is absent: first_seen = date + N "
+                    "(date only, so usable from the next bar)")
     ap.add_argument("--tracking-start", help="ISO date; earlier chatter days are unknown, not zero")
     ap.add_argument("--price-z", type=float, default=3.0)
     ap.add_argument("--chatter-z", type=float, default=3.0)
@@ -686,7 +801,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             price_z=a.price_z, chatter_z=a.chatter_z, min_count=a.min_count, merge_gap=a.merge_gap,
             windows=tuple(int(w) for w in a.windows.split(",")), holdout_frac=a.holdout_frac,
             placebo_n=a.placebo_n, placebo_seed=a.placebo_seed, tracking_start=a.tracking_start,
-            assume_lag_days=a.assume_lag_days, leaky=a.leaky)
+            assume_lag_days=a.assume_lag_days, bar_close=a.bar_close, leaky=a.leaky)
     except (InputError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

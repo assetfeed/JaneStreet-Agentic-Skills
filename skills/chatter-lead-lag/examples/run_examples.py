@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -54,10 +54,13 @@ def unit_checks(chk: Checker) -> None:
     """Hand-made cases for the point-in-time and null-handling rules."""
     d0 = date(2024, 3, 1)
     vint = [{"date": d0, "count": 10, "first_seen": d0}, {"date": d0, "count": 14, "first_seen": d0 + timedelta(days=3)}]
+    # A date-only first_seen is usable only from the next bar, so a revision first seen on d0+3 counts from d0+4.
     chk.check("pit_view: nothing visible before the first vintage", lead_lag.pit_view(vint, d0 - timedelta(days=1)) == {})
+    chk.check("pit_view: a date-only first_seen is not visible on its own day (usable from the next bar)",
+              lead_lag.pit_view(vint, d0) == {} and lead_lag.pit_view(vint, d0 + timedelta(days=1)) == {d0: 10})
     chk.check("pit_view: first vintage until the revision is seen",
-              lead_lag.pit_view(vint, d0 + timedelta(days=2)) == {d0: 10})
-    chk.check("pit_view: revised value once seen", lead_lag.pit_view(vint, d0 + timedelta(days=3)) == {d0: 14})
+              lead_lag.pit_view(vint, d0 + timedelta(days=3)) == {d0: 10})
+    chk.check("pit_view: revised value once seen", lead_lag.pit_view(vint, d0 + timedelta(days=4)) == {d0: 14})
 
     # A revision seen after the evaluation time must not leak into the baseline.
     rows = [{"date": d0 + timedelta(days=i), "count": 10, "first_seen": d0 + timedelta(days=i)} for i in range(25)]
@@ -65,10 +68,12 @@ def unit_checks(chk: Checker) -> None:
     idx = lead_lag.VintageIndex(rows)
     day = d0 + timedelta(days=25)
     early = lead_lag.baseline_stats(idx, day, day, None)
-    late = lead_lag.baseline_stats(idx, day, d0 + timedelta(days=40), None)
+    on_day = lead_lag.baseline_stats(idx, day, d0 + timedelta(days=40), None)  # seen that day, date only: not yet usable
+    late = lead_lag.baseline_stats(idx, day, d0 + timedelta(days=41), None)
     chk.check("baseline ignores a revision first seen later", abs(early[0] - math.log1p(10)) < 1e-12 and early[2] == 25,
               f"mean {early[0]:.4f}, n {early[2]}")
-    chk.check("baseline uses the revision once it is visible", late[0] > early[0] + 0.1)
+    chk.check("baseline ignores a date-only revision on the day it is first seen", on_day == early)
+    chk.check("baseline uses the revision from the next bar after its first_seen", late[0] > early[0] + 0.1)
 
     # Null days are unknown, not zero: 30% nulls leave mean, std and z identical to the compact series.
     values = [10, 14] * 10
@@ -183,6 +188,7 @@ def review_checks(chk: Checker, seed: int) -> None:
               miss == 0 and inc > 0, f"miss {miss}, inconclusive {inc}")
 
     tie_checks(chk)
+    availability_checks(chk)
     parameter_checks(chk, chatter, prices)
     duplicate_price_checks(chk, chatter, prices)
     contradiction_checks(chk)
@@ -220,6 +226,135 @@ def tie_checks(chk: Checker) -> None:
     chk.check("ties: match_episodes keeps returning plain (price, chatter) pairs",
               lead_lag.match_episodes([40], [38, 42], 5) == [(0, 0)])
 
+    # Dependent matches (review by CodeRabbit): price 40 and 44 tie for chatter 42, and chatter 49 can only pair
+    # with price 44. Whether 44-49 exists depends on which price the tie took, so it must not get a direction.
+    want = (2, 2, 0, 0, 0, 0)  # matched, ambiguous, chatter_first, price_first, false_alarm, miss
+    chk.check("dependent ties: price [40, 44], chatter [42, 49]: both pairs ambiguous, no direction counted",
+              counts([40, 44], [42, 49]) == want, str(counts([40, 44], [42, 49])))
+    flagged = lead_lag.match_episodes_flagged([40, 44], [42, 49], 5)
+    chk.check("dependent ties: the follow-up pair 44-49 is flagged as well, not only the tie itself",
+              sorted(flagged) == [(0, 0, True), (1, 1, True)], str(flagged))
+    # Mirror in time (x -> 99 - x): price [55, 59], chatter [50, 57]. The same counts, whichever side the tie is on.
+    chk.check("dependent ties: the time-mirrored case [55, 59] / [50, 57] gives the same counts",
+              counts([55, 59], [50, 57]) == want, str(counts([55, 59], [50, 57])))
+    mirrored = lead_lag.match_episodes_flagged([55, 59], [50, 57], 5)
+    chk.check("dependent ties: the mirrored follow-up pair 55-50 is flagged too",
+              sorted(mirrored) == [(0, 0, True), (1, 1, True)], str(mirrored))
+    # The dependency can sit on the chatter side too: chatter 38 and 42 tie for price 40, price 46 can only use 42.
+    chk.check("dependent ties: a dependent pair through a tied chatter onset is ambiguous (price [40, 46], chatter [38, 42])",
+              counts([40, 46], [38, 42]) == want, str(counts([40, 46], [38, 42])))
+    chk.check("dependent ties: and its mirror (price [53, 59], chatter [57, 61]) gives the same counts",
+              counts([53, 59], [57, 61]) == want, str(counts([53, 59], [57, 61])))
+    # A later pair that shares no onset with the tie keeps its direction: price 60 / chatter 63 is price_first.
+    chk.check("dependent ties: an unrelated later pair keeps its direction",
+              counts([40, 60], [38, 42, 63]) == (2, 1, 0, 1, 1, 0), str(counts([40, 60], [38, 42, 63])))
+
+
+def _shock_dataset(spike_seen: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """200 weekday bars with one +12% shock on bar 102 and flat chatter with one spike dated that same bar.
+
+    Every ordinary day is first seen at 09:30 on its own date (before the close). Only the spike's first_seen varies.
+    Returns (chatter_rows, price_rows, shock_bar).
+    """
+    bars: list[date] = []
+    day = date(2024, 1, 1)
+    while len(bars) < 200:
+        if day.weekday() < 5:
+            bars.append(day)
+        day += timedelta(days=1)
+    shock = 102
+    close, prices = 100.0, []
+    for b, d in enumerate(bars):
+        if b:
+            close *= math.exp(0.12 if b == shock else (0.005 if b % 2 else -0.005))
+        prices.append({"date": d, "close": close})
+    chatter = []
+    for k in range((bars[-1] - bars[0]).days + 1):
+        d = bars[0] + timedelta(days=k)
+        seen = spike_seen if d == bars[shock] else datetime.combine(d, dtime(9, 30))
+        chatter.append({"date": d, "count": 400 if d == bars[shock] else 10 + k % 3, "first_seen": seen})
+    return chatter, prices, shock
+
+
+def availability_checks(chk: Checker) -> None:
+    """One rule for first_seen: date only -> next price bar; with a time -> compared with the bar close."""
+    fri = date(2024, 3, 1)   # a Friday
+    close = lead_lag.DEFAULT_BAR_CLOSE
+    chk.check("available_from: a date-only first_seen is usable from the next day, the close time does not matter",
+              lead_lag.available_from(fri, close) == fri + timedelta(days=1)
+              and lead_lag.available_from(fri, dtime(23, 59)) == fri + timedelta(days=1))
+    chk.check("available_from: a time at or before the close counts for that day, a later one for the next day",
+              lead_lag.available_from(datetime(2024, 3, 1, 15, 59), close) == fri
+              and lead_lag.available_from(datetime(2024, 3, 1, 16, 0), close) == fri
+              and lead_lag.available_from(datetime(2024, 3, 1, 16, 1), close) == fri + timedelta(days=1))
+    chk.check("available_from: the bar close is a parameter",
+              lead_lag.available_from(datetime(2024, 3, 1, 20, 0), dtime(21, 0)) == fri)
+    chk.check("available_from: a timestamp with a UTC offset is refused, not guessed",
+              _rejects(lambda: lead_lag.available_from(datetime(2024, 3, 1, 15, 0, tzinfo=timezone.utc), close)))
+
+    # Index level: a value exported after the close of D is not known at D's close, only from the next bar.
+    for label, seen in (("date-only", fri), ("20:00 timestamp", datetime(2024, 3, 1, 20, 0))):
+        idx = lead_lag.VintageIndex([{"date": fri, "count": 50, "first_seen": seen}])
+        chk.check(f"after-close export ({label}): unknown at that day's close, known at the next bar's",
+                  idx.value_at(fri, fri) is None and idx.value_at(fri, fri + timedelta(days=1)) == 50
+                  and not idx.is_known(fri, fri, None) and idx.is_known(fri, fri + timedelta(days=1), None))
+    idx = lead_lag.VintageIndex([{"date": fri, "count": 50, "first_seen": datetime(2024, 3, 1, 15, 30)}])
+    chk.check("a timestamp before the close is known at that day's close", idx.value_at(fri, fri) == 50)
+
+    # A Friday after-close export belongs to Monday's bar (Saturday maps to the next bar by date lookup).
+    bars = [date(2024, 2, 29), fri, date(2024, 3, 4)]
+    ev = [(lead_lag.available_from(datetime(2024, 3, 1, 20, 0)), fri)]
+    chk.check("event_bars: a Friday after-close export lands on Monday's bar",
+              lead_lag.event_bars(ev, bars) == [2] and lead_lag.event_bars([(fri, fri)], bars) == [1])
+
+    # End to end: spike and shock share a date. Only the first_seen of the spike differs between the runs.
+    def outcome(spike_seen: Any, **kw: Any) -> tuple[str, str]:
+        chatter, prices, _ = _shock_dataset(spike_seen)
+        res = lead_lag.analyze(chatter, prices, **kw)
+        c = res["counts"]
+        if c["price_episodes"] != 1 or c["chatter_episodes"] != 1:  # the fixture itself is broken
+            return (f"fixture: {c}", "")
+        seen = {("simultaneous" if w["simultaneous"] else "price_first" if w["price_first"]
+                 else "chatter_first" if w["chatter_first"] else "unmatched") for w in res["windows"]}
+        return (",".join(sorted(seen)), res["parameters"]["bar_close"])
+
+    shock_day = _shock_dataset(date(2024, 1, 1))[1][102]["date"]
+    runs = [
+        ("date-only first_seen on the shock day", shock_day, {}, "price_first"),
+        ("first_seen 20:00 on the shock day (after the 16:00 close)", datetime.combine(shock_day, dtime(20, 0)), {},
+         "price_first"),
+        ("first_seen 15:30 on the shock day (before the close)", datetime.combine(shock_day, dtime(15, 30)), {},
+         "simultaneous"),
+        ("first_seen exactly at the 16:00 close", datetime.combine(shock_day, dtime(16, 0)), {}, "simultaneous"),
+        ("first_seen 20:00 with --bar-close 21:00", datetime.combine(shock_day, dtime(20, 0)), {"bar_close": "21:00"},
+         "simultaneous"),
+    ]
+    for label, seen, kw, want in runs:
+        got = outcome(seen, **kw)[0]
+        chk.check(f"after-close: {label}: the same-day pair is {want} in every window", got == want, f"got {got}")
+    chk.check("after-close: the bar close is reported in the parameters",
+              outcome(shock_day, bar_close=dtime(15, 0))[1] == "15:00" and outcome(shock_day)[1] == "16:00")
+
+    # An assumed lag is date-only too: lag 0 means usable from the next bar, so the same-day pair is price_first.
+    chk.check("assume_lag_days 0 means date-only: usable from the next bar (labelled approximate PIT)",
+              lead_lag.analyze([{"date": r["date"], "count": r["count"], "first_seen": None}
+                                for r in _shock_dataset(shock_day)[0]], _shock_dataset(shock_day)[1],
+                               assume_lag_days=0)["windows"][0]["price_first"] == 1)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "chatter.csv"
+        path.write_text("date,count,first_seen\n2024-03-01,10,2024-03-01\n2024-03-01,12,2024-03-01T20:00\n"
+                        "2024-03-02,11,2024-03-02 09:30\n", encoding="utf-8")
+        rows = lead_lag.load_chatter(str(path))
+        chk.check("load_chatter: first_seen may be a date or an exchange-local datetime",
+                  [type(r["first_seen"]) for r in rows] == [date, datetime, datetime]
+                  and rows[1]["first_seen"] == datetime(2024, 3, 1, 20, 0))
+        for bad, why in (("2024-03-01T20:00+00:00", "UTC offset"), ("2024-03-01T20:00Z", "UTC offset (Z)"),
+                         ("2024-02-29T20:00", "before the date"), ("yesterday", "not a date")):
+            path.write_text(f"date,count,first_seen\n2024-03-01,10,{bad}\n", encoding="utf-8")
+            chk.check(f"load_chatter: first_seen {bad!r} is rejected ({why})",
+                      _rejects(lambda: lead_lag.load_chatter(str(path))))
+
 
 def parameter_checks(chk: Checker, chatter: list[dict[str, Any]], prices: list[dict[str, Any]]) -> None:
     """price_z, chatter_z, min_count and merge_gap are validated with errors that name the parameter."""
@@ -243,6 +378,12 @@ def parameter_checks(chk: Checker, chatter: list[dict[str, Any]], prices: list[d
     bad = [-1, 11, 2.5, "2", None, True]
     chk.check("merge_gap: negative, above the longest window, fractional, non-numeric and boolean are rejected",
               all(refused("merge_gap", v) for v in bad), str([v for v in bad if not refused("merge_gap", v)]))
+    bad = ["4pm", "25:00", "", None, 16, True, dtime(16, 0, tzinfo=timezone.utc)]
+    chk.check("bar_close: malformed, non-time and offset-carrying values are rejected by name",
+              all(refused("bar_close", v) for v in bad), str([v for v in bad if not refused("bar_close", v)]))
+    chk.check("bar_close: HH:MM text and time objects are accepted",
+              all(lead_lag.analyze(chatter, prices, bar_close=v)["parameters"]["bar_close"] == want
+                  for v, want in (("09:30", "09:30"), (dtime(16, 0), "16:00"), ("16:00:30", "16:00:30"))))
     chk.check("merge_gap: the bound follows the windows (11 is fine with a window of 12)",
               lead_lag.analyze(chatter, prices, windows=(1, 3, 12), merge_gap=11)["parameters"]["merge_gap"] == 11)
     chk.check("parameters: the smallest sensible values are accepted",
@@ -257,6 +398,12 @@ def parameter_checks(chk: Checker, chatter: list[dict[str, Any]], prices: list[d
                      (["--price-z", "0"], ["--chatter-z", "nan"], ["--min-count", "0"], ["--merge-gap", "-1"])]
         chk.check("CLI: invalid parameters exit with code 2 and an error message",
                   codes == [2, 2, 2, 2] and err.getvalue().count("error:") == 4, f"codes {codes}")
+        with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()) as out:
+            bad_code = lead_lag.main(base + ["--bar-close", "25:00"])
+            ok_code = lead_lag.main(base + ["--bar-close", "21:00", "--json"])
+        chk.check("CLI: --bar-close is validated and passed through",
+                  bad_code == 2 and "bar_close" in err.getvalue() and ok_code == 0
+                  and json.loads(out.getvalue())["parameters"]["bar_close"] == "21:00")
 
 
 def duplicate_price_checks(chk: Checker, chatter: list[dict[str, Any]], prices: list[dict[str, Any]]) -> None:

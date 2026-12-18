@@ -14,11 +14,13 @@ import csv
 import json
 import math
 import random
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
 START = date(2024, 1, 1)
+SEEN_AT = time(9, 30)  # every value is first seen at this time of day, before the default 16:00 bar close, so a
+#                        value dated D is usable on bar D (a date-only first_seen would shift it to the next bar)
 N_DAYS = 730
 N_SHOCKS = 36
 SHOCK_MIN_BAR = 70
@@ -79,7 +81,7 @@ def _chatter(rng: random.Random, days: list[date], spikes: list[date], seen_lag:
         lam = BASE_COUNT * (WEEKEND_FACTOR if d.weekday() >= 5 else 1.0)
         lam *= rng.lognormvariate(0.0, 0.25) * mult.get(d, 1.0)
         count = max(0, round(rng.gauss(lam, math.sqrt(lam))))
-        rows.append({"date": d, "count": count, "first_seen": d + timedelta(days=seen_lag)})
+        rows.append({"date": d, "count": count, "first_seen": datetime.combine(d + timedelta(days=seen_lag), SEEN_AT)})
     return rows
 
 
@@ -174,7 +176,7 @@ def write_scenario(out_dir: Path, chatter: list[Row], prices: list[Row], truth: 
         w.writerow(["date", "count", "first_seen"])
         for r in chatter:
             w.writerow([r["date"].isoformat(), "" if r["count"] is None else r["count"],
-                        r["first_seen"].isoformat()])
+                        r["first_seen"].isoformat(timespec="minutes")])
     with open(target / "prices.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(["date", "close"])
