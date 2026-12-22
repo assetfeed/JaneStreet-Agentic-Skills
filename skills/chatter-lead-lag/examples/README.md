@@ -81,7 +81,7 @@ decision time of a daily bar is its close, `--bar-close` (default `16:00`, excha
 
 Timestamps are exchange-local wall-clock time without a UTC offset; a value with an offset (`+00:00`, `Z`) is
 rejected rather than guessed, because a fixed offset would be wrong for half of the year around daylight saving
-time. There is one close time for all bars: early-close days are not modeled, so for such data set `--bar-close` to
+time. The close time is given in whole seconds (`16:00` or `16:00:30`); a fraction of a second is rejected with an error, so the value in the report is always exactly the one that was used. There is one close time for all bars: early-close days are not modeled, so for such data set `--bar-close` to
 the earliest close. `--assume-lag-days N` produces a bare date `date + N`, so even `N = 0` makes a value usable
 from the next bar.
 

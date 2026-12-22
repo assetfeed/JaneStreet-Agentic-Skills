@@ -86,6 +86,8 @@ class Params:
         if not isinstance(self.bar_close, time) or self.bar_close.tzinfo is not None:
             raise InputError(f"bar_close must be a time of day such as 16:00 (exchange-local, no UTC offset), "
                              f"got {self.bar_close!r}")
+        if self.bar_close.microsecond:
+            raise InputError(f"bar_close must be whole seconds (no fraction of a second), got {self.bar_close!r}")
         self.windows = tuple(sorted({int(w) for w in self.windows}))
         if not self.windows or self.windows[0] < 1:
             raise InputError("windows must be positive integers")
@@ -881,7 +883,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--chatter", required=True, help="chatter.csv (date,count[,first_seen]); first_seen is "
                     "YYYY-MM-DD (usable from the next bar) or YYYY-MM-DDTHH:MM exchange-local (compared with --bar-close)")
     ap.add_argument("--prices", required=True, help="prices.csv (date,close)")
-    ap.add_argument("--bar-close", default="16:00", help="HH:MM exchange-local close of a price bar; a first_seen "
+    ap.add_argument("--bar-close", default="16:00", help="HH:MM (whole seconds) exchange-local close of a price bar; a first_seen "
                     "time at or before it counts for that day's bar, a later one for the next bar (default 16:00)")
     ap.add_argument("--assume-lag-days", type=int, help="only if first_seen is absent: first_seen = date + N "
                     "(date only, so usable from the next bar)")

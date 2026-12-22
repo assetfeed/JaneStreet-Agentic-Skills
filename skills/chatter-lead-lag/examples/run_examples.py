@@ -523,6 +523,11 @@ def parameter_checks(chk: Checker, chatter: list[dict[str, Any]], prices: list[d
     bad = ["4pm", "25:00", "", None, 16, True, dtime(16, 0, tzinfo=timezone.utc)]
     chk.check("bar_close: malformed, non-time and offset-carrying values are rejected by name",
               all(refused("bar_close", v) for v in bad), str([v for v in bad if not refused("bar_close", v)]))
+    frac = ["16:00:00.5", "16:00:00.000001", dtime(16, 0, 0, 500000), dtime(15, 59, 59, 1)]
+    chk.check("bar_close: fractional seconds are rejected by name (the report keeps whole seconds only)",
+              all(refused("bar_close", v) for v in frac), str([v for v in frac if not refused("bar_close", v)]))
+    chk.check("bar_close: whole seconds are still accepted and reported exactly",
+              lead_lag.analyze(chatter, prices, bar_close="16:00:01")["parameters"]["bar_close"] == "16:00:01")
     chk.check("bar_close: HH:MM text and time objects are accepted",
               all(lead_lag.analyze(chatter, prices, bar_close=v)["parameters"]["bar_close"] == want
                   for v, want in (("09:30", "09:30"), (dtime(16, 0), "16:00"), ("16:00:30", "16:00:30"))))
@@ -546,6 +551,9 @@ def parameter_checks(chk: Checker, chatter: list[dict[str, Any]], prices: list[d
         chk.check("CLI: --bar-close is validated and passed through",
                   bad_code == 2 and "bar_close" in err.getvalue() and ok_code == 0
                   and json.loads(out.getvalue())["parameters"]["bar_close"] == "21:00")
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            frac_code = lead_lag.main(base + ["--bar-close", "16:00:00.5"])
+        chk.check("CLI: --bar-close with fractional seconds exits with code 2", frac_code == 2)
 
 
 def duplicate_price_checks(chk: Checker, chatter: list[dict[str, Any]], prices: list[dict[str, Any]]) -> None:
