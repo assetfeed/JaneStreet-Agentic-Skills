@@ -52,10 +52,13 @@ revised one afterwards (a date-only `first_seen` counts from the next bar); a ba
 seen later; a series with 30% null days gives the
 identical mean, std and z-score as the compact series with the same non-null values (and zero-filling would not);
 a missing `first_seen` column is refused unless `--assume-lag-days` is given (the run is then labelled
-`approximate_pit`); the CSV round trip keeps nulls as nulls; a chatter onset 2 bars before and another 2 bars
-after one price onset is one `ambiguous` match, never `chatter_first` (equal distances are not ranked by the sign
-of the lag); a pair that depends on such a tie is `ambiguous` too, not only the tie itself (price `[40, 44]`,
-chatter `[42, 49]`, window 5, and the same case mirrored in time: price `[55, 59]`, chatter `[50, 57]`);
+`approximate_pit`); the CSV round trip keeps nulls as nulls; matching does not depend on the direction of time
+(price `[40, 42, 46]`, chatter `[41, 44, 49, 50]`, window 4 gives 3 matches, and so does the same case reflected
+around 99, price `[53, 57, 59]`, chatter `[49, 50, 55, 58]`; 300 random cases are also compared with a brute force
+over every matching); the matching uses as many pairs as possible, then the least total distance, and a pair is
+`ambiguous` only if some equally good matching does not contain it (a chatter onset 2 bars before and another 2
+bars after one price onset is one `ambiguous` match, never `chatter_first`), while a pair that every best
+matching contains keeps its direction (price `[40, 44]`, chatter `[42, 49]`, window 5: both pairs are forced);
 an export made after the close does not touch that day's signal (a spike and a price shock on the same date are
 `simultaneous` only if the spike was first seen at or before the bar close; a bare date or a later time makes the
 pair `price_first`); `price_z`, `chatter_z`, `min_count`, `merge_gap` and `bar_close` are validated and a

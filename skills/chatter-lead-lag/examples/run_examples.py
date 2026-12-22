@@ -16,6 +16,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import subprocess
 import sys
@@ -215,9 +216,10 @@ def tie_checks(chk: Checker) -> None:
               counts([38, 42], [40]) == (1, 1, 0, 0, 0, 1), str(counts([38, 42], [40])))
     chk.check("ties: reversing that case gives the same counts", counts([57, 61], [59]) == counts([38, 42], [40]))
     # A chain of equal distances (price 10 and 14 both 2 away from chatter 12; price 10 also 2 from chatter 8).
+    # Only one maximum matching exists (10-8 and 14-12), so both pairs are determined, not ambiguous.
     flagged = lead_lag.match_episodes_flagged([10, 14], [8, 12], 5)
-    chk.check("ties: a chain of equal-distance candidates flags every pair it decides",
-              len(flagged) == 2 and all(f for _, _, f in flagged), str(flagged))
+    chk.check("ties: a chain whose only maximum matching is 10-8, 14-12 has no ambiguous pair",
+              sorted(flagged) == [(0, 0, False), (1, 1, False)], str(flagged))
     # Different distances are not a tie: the nearer partner wins and keeps its direction.
     chk.check("ties: unequal distances (2 vs 3) are not ambiguous", counts([40], [38, 43]) == (1, 0, 1, 0, 1, 0),
               str(counts([40], [38, 43])))
@@ -226,28 +228,116 @@ def tie_checks(chk: Checker) -> None:
     chk.check("ties: match_episodes keeps returning plain (price, chatter) pairs",
               lead_lag.match_episodes([40], [38, 42], 5) == [(0, 0)])
 
-    # Dependent matches (review by CodeRabbit): price 40 and 44 tie for chatter 42, and chatter 49 can only pair
-    # with price 44. Whether 44-49 exists depends on which price the tie took, so it must not get a direction.
-    want = (2, 2, 0, 0, 0, 0)  # matched, ambiguous, chatter_first, price_first, false_alarm, miss
-    chk.check("dependent ties: price [40, 44], chatter [42, 49]: both pairs ambiguous, no direction counted",
-              counts([40, 44], [42, 49]) == want, str(counts([40, 44], [42, 49])))
-    flagged = lead_lag.match_episodes_flagged([40, 44], [42, 49], 5)
-    chk.check("dependent ties: the follow-up pair 44-49 is flagged as well, not only the tie itself",
-              sorted(flagged) == [(0, 0, True), (1, 1, True)], str(flagged))
-    # Mirror in time (x -> 99 - x): price [55, 59], chatter [50, 57]. The same counts, whichever side the tie is on.
-    chk.check("dependent ties: the time-mirrored case [55, 59] / [50, 57] gives the same counts",
-              counts([55, 59], [50, 57]) == want, str(counts([55, 59], [50, 57])))
-    mirrored = lead_lag.match_episodes_flagged([55, 59], [50, 57], 5)
-    chk.check("dependent ties: the mirrored follow-up pair 55-50 is flagged too",
-              sorted(mirrored) == [(0, 0, True), (1, 1, True)], str(mirrored))
-    # The dependency can sit on the chatter side too: chatter 38 and 42 tie for price 40, price 46 can only use 42.
-    chk.check("dependent ties: a dependent pair through a tied chatter onset is ambiguous (price [40, 46], chatter [38, 42])",
-              counts([40, 46], [38, 42]) == want, str(counts([40, 46], [38, 42])))
-    chk.check("dependent ties: and its mirror (price [53, 59], chatter [57, 61]) gives the same counts",
-              counts([53, 59], [57, 61]) == want, str(counts([53, 59], [57, 61])))
+    # Price 40 and 44 both reach chatter 42, and chatter 49 can only pair with price 44. Matching 44-42 would
+    # strand 40 and 49, so the only maximum matching is 40-42, 44-49: both pairs are determined and keep their
+    # direction (lags +2 and +5, price first). Nothing is arbitrary here, so nothing is flagged.
+    # Counts are (matched, ambiguous, chatter_first, price_first, false_alarm, miss).
+    chk.check("forced pairs: price [40, 44], chatter [42, 49] has one maximum matching, directions counted",
+              counts([40, 44], [42, 49]) == (2, 0, 0, 2, 0, 0), str(counts([40, 44], [42, 49])))
+    # Mirror in time (x -> 99 - x): price [55, 59], chatter [50, 57]. Chatter now comes first.
+    chk.check("forced pairs: the time-mirrored case [55, 59] / [50, 57] swaps the two directions",
+              counts([55, 59], [50, 57]) == (2, 0, 2, 0, 0, 0), str(counts([55, 59], [50, 57])))
+    # The same shape on the chatter side: chatter 38 and 42 both reach price 40, price 46 can only use 42.
+    chk.check("forced pairs: price [40, 46], chatter [38, 42] is forced as well",
+              counts([40, 46], [38, 42]) == (2, 0, 2, 0, 0, 0), str(counts([40, 46], [38, 42])))
+    chk.check("forced pairs: and its mirror (price [53, 59], chatter [57, 61]) swaps the directions",
+              counts([53, 59], [57, 61]) == (2, 0, 0, 2, 0, 0), str(counts([53, 59], [57, 61])))
     # A later pair that shares no onset with the tie keeps its direction: price 60 / chatter 63 is price_first.
-    chk.check("dependent ties: an unrelated later pair keeps its direction",
+    chk.check("ties: an unrelated later pair keeps its direction",
               counts([40, 60], [38, 42, 63]) == (2, 1, 0, 1, 1, 0), str(counts([40, 60], [38, 42, 63])))
+    # Two maximum matchings of equal total distance (40-42, 41-43 and 40-43, 41-42): neither is preferred.
+    chk.check("ties: price [40, 41], chatter [42, 43] has two equally good matchings, both pairs ambiguous",
+              counts([40, 41], [42, 43]) == (2, 2, 0, 0, 0, 0), str(counts([40, 41], [42, 43])))
+    chk.check("ties: and its mirror, price [58, 59], chatter [56, 57], gives the same",
+              counts([58, 59], [56, 57]) == (2, 2, 0, 0, 0, 0), str(counts([58, 59], [56, 57])))
+
+    mirror_checks(chk)
+
+
+def mirror_checks(chk: Checker) -> None:
+    """Matching must not depend on the direction of time: x -> 99 - x gives the same counts, directions swapped."""
+    seg = lead_lag.Segment(0, 99)
+
+    def run(price_on: list[int], chat_on: list[int], window: int, cover: dict[int, float] | None = None) -> dict[str, Any]:
+        coverage = (lambda b, w: 1.0) if cover is None else (lambda b, w: cover[b])
+        return lead_lag.evaluate_window(price_on, chat_on, seg, window, coverage, None)
+
+    def mirror(xs: list[int]) -> list[int]:
+        return sorted(99 - x for x in xs)
+
+    def same_when_mirrored(price_on: list[int], chat_on: list[int], window: int,
+                           cover: dict[int, float] | None = None) -> bool:
+        a = run(price_on, chat_on, window, cover)
+        b = run(mirror(price_on), mirror(chat_on), window,
+                None if cover is None else {99 - k: v for k, v in cover.items()})
+        keys = ("matched", "ambiguous", "simultaneous", "miss", "inconclusive", "false_alarm")
+        return all(a[k] == b[k] for k in keys) and a["chatter_first"] == b["price_first"] \
+            and a["price_first"] == b["chatter_first"]
+
+    # The case from the review: a greedy pass takes 3 matches one way and only 2 the other way.
+    forward = run([40, 42, 46], [41, 44, 49, 50], 4)
+    backward = run([53, 57, 59], [49, 50, 55, 58], 4)
+    chk.check("mirror: price [40, 42, 46], chatter [41, 44, 49, 50], window 4 gives 3 matches",
+              forward["matched"] == 3 and forward["false_alarm"] == 1 and forward["price_first"] == 3, str(forward["matched"]))
+    chk.check("mirror: the same series reflected around 99 (price [53, 57, 59], chatter [49, 50, 55, 58]) gives 3 too",
+              backward["matched"] == 3 and backward["false_alarm"] == 1 and backward["chatter_first"] == 3,
+              str(backward["matched"]))
+    chk.check("mirror: the review case counts are identical when mirrored (directions swapped)",
+              same_when_mirrored([40, 42, 46], [41, 44, 49, 50], 4))
+    chk.check("mirror: unmatched onsets are mirror-invariant too (price [38, 42], chatter [40])",
+              same_when_mirrored([38, 42], [40], 5, {38: 1.0, 42: 1.0}))
+
+    # Random small cases against an independent brute force over every matching.
+    rng = random.Random(20240601)
+    bad_mirror, bad_oracle, bad_total = [], [], []
+    for _ in range(300):
+        window = rng.randint(1, 6)
+        price_on = sorted(rng.sample(range(10, 60), rng.randint(0, 5)))
+        chat_on = sorted(rng.sample(range(10, 60), rng.randint(0, 5)))
+        cover = {k: rng.choice((0.4, 1.0)) for k in range(100)}
+        if not same_when_mirrored(price_on, chat_on, window, cover):
+            bad_mirror.append((price_on, chat_on, window))
+        edges = {(i, j): abs(c - p) for i, p in enumerate(price_on) for j, c in enumerate(chat_on)
+                 if abs(c - p) <= window}
+        best = _optimal_matchings(edges)
+        flagged = lead_lag.match_episodes_flagged(price_on, chat_on, window)
+        got = {(i, j) for i, j, _ in flagged}
+        determined = {(i, j) for i, j, amb in flagged if not amb}
+        forced = set.intersection(*(set(m) for m in best)) if best else set()
+        if len(flagged) != len(best[0]) or got not in best or determined != forced:
+            bad_oracle.append((price_on, chat_on, window))
+        stats = run(price_on, chat_on, window, cover)
+        if stats["matched"] + stats["miss"] + stats["inconclusive"] != len(price_on) \
+                or stats["matched"] + stats["false_alarm"] != len(chat_on) \
+                or lead_lag._count_valid_pairs(price_on, chat_on, seg, window) != stats["matched"]:
+            bad_total.append((price_on, chat_on, window))
+    chk.check("mirror: 300 random cases give identical counts forward and reflected", not bad_mirror, str(bad_mirror[:2]))
+    chk.check("matching: 300 random cases agree with a brute force (maximum size, least total distance, "
+              "a pair is unambiguous only if every optimal matching contains it)", not bad_oracle, str(bad_oracle[:2]))
+    chk.check("matching: matched + unmatched add up to the onsets, and the placebo counter agrees with the matcher",
+              not bad_total, str(bad_total[:2]))
+
+
+def _optimal_matchings(edges: dict[tuple[int, int], int]) -> list[frozenset[tuple[int, int]]]:
+    """Every matching with the most pairs and, among those, the least total distance (brute force, tiny inputs)."""
+    by_price: dict[int, list[int]] = {}
+    for i, j in sorted(edges):
+        by_price.setdefault(i, []).append(j)
+    prices = sorted(by_price)
+    found: list[tuple[int, int, frozenset[tuple[int, int]]]] = []
+
+    def walk(k: int, used: frozenset[int], pairs: tuple[tuple[int, int], ...]) -> None:
+        if k == len(prices):
+            found.append((-len(pairs), sum(edges[e] for e in pairs), frozenset(pairs)))
+            return
+        walk(k + 1, used, pairs)
+        for j in by_price[prices[k]]:
+            if j not in used:
+                walk(k + 1, used | {j}, pairs + ((prices[k], j),))
+
+    walk(0, frozenset(), ())
+    best = min((c, d) for c, d, _ in found)
+    return [m for c, d, m in found if (c, d) == best]
 
 
 def _shock_dataset(spike_seen: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:

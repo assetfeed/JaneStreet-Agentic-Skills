@@ -30,7 +30,7 @@ import json
 import math
 import random
 import sys
-from collections import Counter
+from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Any, Callable, Iterable, Sequence
@@ -381,71 +381,167 @@ class Segment:
         return self.end - self.start + 1
 
 
-def match_episodes_flagged(price_on: Sequence[int], chat_on: Sequence[int],
-                           window: int) -> list[tuple[int, int, bool]]:
-    """One-to-one greedy matching, smallest |lag| first; ties and what depends on them are flagged.
+def _optimal_pairs(edges: Sequence[tuple[int, int, int]]) -> tuple[int, list[tuple[int, int]]]:
+    """Most pairs first, then least total distance, over edges (price_index, chatter_index, distance).
 
-    Returns (price_index, chatter_index, ambiguous) triples; lag = chatter onset - price onset, and
-    chatter_index points into sorted(chat_on).
+    Successive shortest paths on a unit-capacity flow network; returns (total distance, pairs).
+    """
+    prices = sorted({i for i, _, _ in edges})
+    chats = sorted({j for _, j, _ in edges})
+    p_node = {i: 1 + k for k, i in enumerate(prices)}
+    c_node = {j: 1 + len(prices) + k for k, j in enumerate(chats)}
+    src, snk = 0, 1 + len(prices) + len(chats)
+    to: list[int] = []
+    cap: list[int] = []
+    cost: list[int] = []
+    adj: list[list[int]] = [[] for _ in range(snk + 1)]
 
-    A pair is ambiguous in two cases, and in both its direction must not be counted as chatter_first or
-    price_first (it is still matched, and matching counts do not depend on the sign of the lag):
+    def add(u: int, v: int, c: int) -> int:
+        adj[u].append(len(to))
+        to.append(v)
+        cap.append(1)
+        cost.append(c)
+        adj[v].append(len(to))
+        to.append(u)
+        cap.append(0)
+        cost.append(-c)
+        return len(to) - 2
 
-    * Tie: at its distance another still-free candidate competes for the same price or chatter onset (for
-      example chatter at -2 and +2 around one price onset). Nothing in the data says which partner is right.
-    * Dependent match: one of its onsets took part in such a tie at a shorter distance. Which partner the tie
-      took decides whether this onset is still free, so the existence or direction of this later pair rests on
-      the same arbitrary choice (price 40 and 44 tied for chatter 42; a later 44-49 pair exists only if 44
-      was not the one taken).
+    for i in prices:
+        add(src, p_node[i], 0)
+    for j in chats:
+        add(c_node[j], snk, 0)
+    pair_edge = {add(p_node[i], c_node[j], d): (i, j) for i, j, d in edges}
+    total = 0
+    while True:
+        dist = [math.inf] * (snk + 1)
+        dist[src] = 0
+        via = [-1] * (snk + 1)
+        queue, queued = deque([src]), {src}
+        while queue:
+            u = queue.popleft()
+            queued.discard(u)
+            for e in adj[u]:
+                if cap[e] and dist[u] + cost[e] < dist[to[e]]:
+                    dist[to[e]] = dist[u] + cost[e]
+                    via[to[e]] = e
+                    if to[e] not in queued:
+                        queue.append(to[e])
+                        queued.add(to[e])
+        if dist[snk] == math.inf:
+            break
+        v = snk
+        while v != src:
+            e = via[v]
+            cap[e] -= 1
+            cap[e ^ 1] += 1
+            v = to[e ^ 1]
+        total += int(dist[snk])
+    return total, [pair for e, pair in pair_edge.items() if cap[e] == 0]
 
-    Which tied partner is taken still has to be chosen. The pair whose onsets have the fewest other free
-    candidates in the window goes first, so a tie does not needlessly strand a later partner (this also makes
-    the result the same when the series is mirrored in time); the lowest indices break what remains.
+
+def _components(edges: Sequence[tuple[int, int, int]]) -> list[list[tuple[int, int, int]]]:
+    """Split edges into connected components (a price and a chatter onset are linked by an edge)."""
+    parent: dict[tuple[str, int], tuple[str, int]] = {}
+
+    def find(x: tuple[str, int]) -> tuple[str, int]:
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i, j, _ in edges:
+        parent[find(("p", i))] = find(("c", j))
+    groups: dict[tuple[str, int], list[tuple[int, int, int]]] = {}
+    for edge in edges:
+        groups.setdefault(find(("p", edge[0])), []).append(edge)
+    return list(groups.values())
+
+
+def _same_optimum(comp: Sequence[tuple[int, int, int]], pair: tuple[int, int], size: int, cost: int) -> bool:
+    """True if the component keeps the same optimum (size, total distance) after removing the edge `pair`."""
+    rest_cost, rest = _optimal_pairs([e for e in comp if e[:2] != pair])
+    return (len(rest), rest_cost) == (size, cost)
+
+
+@dataclass(frozen=True)
+class Matching:
+    """Result of match_onsets.
+
+    pairs: (price_index, chatter_index, ambiguous) of one optimal matching, ordered by distance. Which optimal
+        matching is shown carries no meaning; the pairs flagged ambiguous must not be read for direction.
+    open_price: one entry per price onset left without a partner. The entry lists the price indices that may be
+        the one left over: one index when the leftover is the same in every optimal matching, otherwise every
+        price onset of the connected group (which of them stays unmatched is arbitrary).
+    """
+
+    pairs: list[tuple[int, int, bool]]
+    open_price: list[tuple[int, ...]]
+
+
+def match_onsets(price_on: Sequence[int], chat_on: Sequence[int], window: int) -> Matching:
+    """Pair price and chatter onsets within +-window bars; the policy does not depend on the direction of time.
+
+    Policy: use as many pairs as possible, and among such matchings the least total |lag|. A pair is
+    unambiguous only if every matching of that kind contains it. If several matchings are equally good, the
+    pairs they disagree on are flagged ambiguous: they are matched, but their direction must not be counted as
+    chatter_first or price_first. The size, the set of unambiguous pairs and the left-over counts are properties
+    of the onsets alone, so reflecting the series in time gives the same result with every lag sign reversed.
+
+    chatter_index points into sorted(chat_on); lag = chatter onset - price onset.
     """
     chat = sorted(chat_on)
-    by_distance: dict[int, list[tuple[int, int]]] = {}
+    edges: list[tuple[int, int, int]] = []
     for i, p in enumerate(price_on):
         lo = bisect.bisect_left(chat, p - window)
         hi = bisect.bisect_right(chat, p + window)
-        for j in range(lo, hi):
-            by_distance.setdefault(abs(chat[j] - p), []).append((i, j))
-    used_p: set[int] = set()
-    used_c: set[int] = set()
-    tainted_p: set[int] = set()  # onsets that took part in a tie: their availability is an arbitrary outcome
-    tainted_c: set[int] = set()
-    out: list[tuple[int, int, bool]] = []
-    for dist in sorted(by_distance):
-        live = [(i, j) for i, j in by_distance[dist] if i not in used_p and j not in used_c]
-        if not live:
-            continue
-        rivals_p = Counter(i for i, _ in live)
-        rivals_c = Counter(j for _, j in live)
-        tied = {(i, j) for i, j in live if rivals_p[i] > 1 or rivals_c[j] > 1}
-        order = sorted(live)
-        if tied:
-            deg_p: Counter[int] = Counter()
-            deg_c: Counter[int] = Counter()
-            for edges in by_distance.values():
-                for i, j in edges:
-                    if i not in used_p and j not in used_c:
-                        deg_p[i] += 1
-                        deg_c[j] += 1
-            order = sorted(live, key=lambda e: (deg_p[e[0]] + deg_c[e[1]], e))
-        for i, j in order:
-            if i in used_p or j in used_c:
-                continue
-            used_p.add(i)
-            used_c.add(j)
-            out.append((i, j, (i, j) in tied or i in tainted_p or j in tainted_c))
-        for i, j in tied:  # applied after the level: later distances depend on this tie
-            tainted_p.add(i)
-            tainted_c.add(j)
-    return out
+        edges.extend((i, j, abs(chat[j] - p)) for j in range(lo, hi))
+    linked = {i for i, _, _ in edges}
+    open_price: list[tuple[int, ...]] = [(i,) for i in range(len(price_on)) if i not in linked]
+    pairs: list[tuple[int, int, bool, int]] = []
+    for comp in _components(edges):
+        best_cost, best = _optimal_pairs(comp) if len(comp) > 1 else (comp[0][2], [comp[0][:2]])
+        dist = {(i, j): d for i, j, d in comp}
+        # A pair is arbitrary if the matching can lose it and stay as large and as short.
+        flags = {pair: len(comp) > 1 and _same_optimum(comp, pair, len(best), best_cost) for pair in best}
+        for pair in best:
+            pairs.append((pair[0], pair[1], flags[pair], dist[pair]))
+        comp_prices = sorted({i for i, _, _ in comp})
+        matched = {i for i, _ in best}
+        if any(flags.values()):
+            open_price.extend([tuple(comp_prices)] * (len(comp_prices) - len(best)))
+        else:
+            open_price.extend((i,) for i in comp_prices if i not in matched)
+    pairs.sort(key=lambda t: (t[3], t[0], t[1]))
+    return Matching([(i, j, amb) for i, j, amb, _ in pairs], open_price)
+
+
+def match_episodes_flagged(price_on: Sequence[int], chat_on: Sequence[int],
+                           window: int) -> list[tuple[int, int, bool]]:
+    """(price_index, chatter_index, ambiguous) for one optimal matching; see match_onsets for the policy."""
+    return match_onsets(price_on, chat_on, window).pairs
 
 
 def match_episodes(price_on: Sequence[int], chat_on: Sequence[int], window: int) -> list[tuple[int, int]]:
     """Same matching as match_episodes_flagged, as (price_index, chatter_index) pairs only."""
     return [(i, j) for i, j, _ in match_episodes_flagged(price_on, chat_on, window)]
+
+
+def matching_size(price_on: Sequence[int], chat_on: Sequence[int], window: int) -> int:
+    """Number of pairs of a maximum matching (the size match_onsets uses), by a linear greedy pass.
+
+    Every price onset reaches the chatter onsets in [p - window, p + window], intervals of equal width, so taking
+    for each price onset in time order the earliest chatter onset still free is optimal.
+    """
+    chat = sorted(chat_on)
+    size = j = 0
+    for p in sorted(price_on):
+        while j < len(chat) and chat[j] < p - window:
+            j += 1
+        if j < len(chat) and chat[j] <= p + window:
+            size += 1
+            j += 1
+    return size
 
 
 def censored(k: int, seg: Segment, window: int) -> bool:
@@ -469,7 +565,7 @@ def _observed(onsets: Sequence[int], seg: Segment, window: int) -> list[int]:
 
 def _count_valid_pairs(price_on: Sequence[int], chat_on: Sequence[int], seg: Segment, window: int) -> int:
     """Matched pairs among fully observed onsets; censored ones are removed before matching."""
-    return len(match_episodes(_observed(price_on, seg, window), _observed(chat_on, seg, window), window))
+    return matching_size(_observed(price_on, seg, window), _observed(chat_on, seg, window), window)
 
 
 def placebo_shifts(seg: Segment, wmax: int, n: int, rng: random.Random) -> list[int] | None:
@@ -512,24 +608,20 @@ def evaluate_window(price_on: Sequence[int], chat_on: Sequence[int], seg: Segmen
     """
     p_ok = _observed(price_on, seg, window)
     c_ok = _observed(chat_on, seg, window)
-    pairs = match_episodes_flagged(p_ok, c_ok, window)
+    match = match_onsets(p_ok, c_ok, window)
     out = {"window": window, "matched": 0, "chatter_first": 0, "price_first": 0, "simultaneous": 0,
            "ambiguous": 0, "inconclusive": 0, "miss": 0, "false_alarm": 0}
-    matched_p = {i for i, _, _ in pairs}
-    matched_c = {j for _, j, _ in pairs}
-    for i, j, tied in pairs:
+    for i, j, tied in match.pairs:
         out["matched"] += 1
         lag = c_ok[j] - p_ok[i]
-        if tied:  # a tie, or a pair that depends on one: the direction is not evidence either way
+        if tied:  # an optimal matching could have chosen another partner: the direction is not evidence either way
             out["ambiguous"] += 1
         else:
             out["chatter_first" if lag < 0 else "simultaneous" if lag == 0 else "price_first"] += 1
-    for i, p in enumerate(p_ok):
-        if i not in matched_p:
-            out["miss" if coverage(p, window) >= COVERAGE_MIN else "inconclusive"] += 1
-    for j in range(len(c_ok)):
-        if j not in matched_c:
-            out["false_alarm"] += 1
+    for candidates in match.open_price:  # a miss only if every onset that may be the unmatched one was well covered
+        well_covered = all(coverage(p_ok[i], window) >= COVERAGE_MIN for i in candidates)
+        out["miss" if well_covered else "inconclusive"] += 1
+    out["false_alarm"] = len(c_ok) - out["matched"]
     out["n_price_ep"] = out["matched"] + out["miss"] + out["inconclusive"]
     out["n_chatter_ep"] = out["matched"] + out["false_alarm"]
     out["p_sign"] = sign_test_p(out["chatter_first"], out["price_first"])
@@ -712,10 +804,10 @@ def analyze(chatter_rows: Sequence[dict[str, Any]], price_rows: Sequence[dict[st
 
     caveats = _caveats(mode, rows, p)
     if any(s["ambiguous"] for s in dev_stats) or (holdout is not None and holdout["ambiguous"]):
-        caveats.append("Some matched episodes had equally distant partners on both sides (for example chatter "
-                       "2 bars before and 2 bars after one price onset), or depended on such a tie (a later pair "
-                       "that exists only if the tie went one way): they are counted as matched and ambiguous, "
-                       "never as chatter_first or price_first.")
+        caveats.append("Some matched episodes could be paired in more than one equally good way (for example "
+                       "chatter 2 bars before and 2 bars after one price onset, or two onsets that can swap "
+                       "partners at the same total distance): they are counted as matched and ambiguous, never "
+                       "as chatter_first or price_first.")
 
     params = asdict(p)
     params["tracking_start"] = p.tracking_start.isoformat() if p.tracking_start else None
