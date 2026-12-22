@@ -622,6 +622,23 @@ def adapter_checks(chk: Checker) -> None:
                              capture_output=True, text=True)
         chk.check("adapter: a malformed pull date is refused", bad.returncode != 0)
 
+        # The header is written when the file is missing or empty, and only then.
+        header = "date,count,first_seen"
+        blank = Path(tmp) / "blank.csv"
+        blank.write_text("", encoding="utf-8")
+        subprocess.run([sys.executable, "-I", str(script), str(raw), str(blank)], check=True)
+        lines = blank.read_text(encoding="utf-8").splitlines()
+        chk.check("adapter: an existing but empty file gets the header", lines[:1] == [header] and len(lines) == 3,
+                  str(lines))
+        subprocess.run([sys.executable, "-I", str(script), str(raw), str(blank)], check=True)
+        lines = blank.read_text(encoding="utf-8").splitlines()
+        chk.check("adapter: a second pull appends rows and does not repeat the header",
+                  lines.count(header) == 1 and len(lines) == 5, str(lines))
+        absent = Path(tmp) / "absent.csv"
+        subprocess.run([sys.executable, "-I", str(script), str(raw), str(absent)], check=True)
+        chk.check("adapter: a missing file gets the header",
+                  absent.read_text(encoding="utf-8").splitlines()[:1] == [header])
+
 
 # ---------------------------------------------------------------- scenarios
 

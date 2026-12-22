@@ -73,7 +73,7 @@ if len(sys.argv) > 3:
 else:
     pulled = datetime.fromtimestamp(raw.stat().st_mtime, timezone.utc).date()
 stamp = pulled.isoformat()
-is_new = not out.exists()
+is_new = not out.exists() or out.stat().st_size == 0  # missing or empty file: write the header
 with out.open("a", newline="", encoding="utf-8") as fh:
     writer = csv.writer(fh)
     if is_new:
@@ -85,7 +85,7 @@ with out.open("a", newline="", encoding="utf-8") as fh:
         writer.writerow([row["date"], "" if value is None else value, stamp])
 ```
 
-Run it once per pull, for example `python append_pull.py raw_pull.json chatter.csv`. If the raw file was copied, re-downloaded or touched after the pull, its file time is no longer the pull date: pass the real date, for example `python append_pull.py raw_pull.json chatter.csv 2026-01-05`.
+The header line `date,count,first_seen` is written when the file does not exist or is empty, and never again. Run it once per pull, for example `python append_pull.py raw_pull.json chatter.csv`. If the raw file was copied, re-downloaded or touched after the pull, its file time is no longer the pull date: pass the real date, for example `python append_pull.py raw_pull.json chatter.csv 2026-01-05`.
 
 ## Mapping notes
 
