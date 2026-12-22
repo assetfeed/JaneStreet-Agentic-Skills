@@ -52,7 +52,10 @@ revised one afterwards (a date-only `first_seen` counts from the next bar); a ba
 seen later; a series with 30% null days gives the
 identical mean, std and z-score as the compact series with the same non-null values (and zero-filling would not);
 a missing `first_seen` column is refused unless `--assume-lag-days` is given (the run is then labelled
-`approximate_pit`); the CSV round trip keeps nulls as nulls; matching does not depend on the direction of time
+`approximate_pit`); the CSV round trip keeps nulls as nulls; a day with several versions inside one bar counts as
+its last version (400 at 15:00 then 10 at 15:30 is no event, 10 then 400 is one, 400 then 10 after the close
+is still an event); an event is judged against the baseline known at the bar that receives it, not at the earlier
+date on which the value became usable; matching does not depend on the direction of time
 (price `[40, 42, 46]`, chatter `[41, 44, 49, 50]`, window 4 gives 3 matches, and so does the same case reflected
 around 99, price `[53, 57, 59]`, chatter `[49, 50, 55, 58]`; 300 random cases are also compared with a brute force
 over every matching); the matching uses as many pairs as possible, then the least total distance, and a pair is
@@ -88,7 +91,9 @@ The code analyzes **daily aggregate counts**: one number per date, with when it 
 with a time of day). It does not
 load individual news items or the time they were published or received, so it cannot test any order that depends
 on article-level timestamps. Later revisions and backfills of a day's count are used only from their own
-`first_seen` onward, never retroactively.
+`first_seen` onward, never retroactively. At the close of a bar each day counts as its latest version usable by
+then (several versions inside one bar: the last one), and a chatter event is judged on the bar that receives it,
+with its trailing baseline taken as of that bar (a weekend or holiday value falls to the next bar).
 
 ## Tuned generator parameters
 

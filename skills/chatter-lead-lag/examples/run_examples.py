@@ -190,6 +190,7 @@ def review_checks(chk: Checker, seed: int) -> None:
 
     tie_checks(chk)
     availability_checks(chk)
+    bar_version_checks(chk)
     parameter_checks(chk, chatter, prices)
     duplicate_price_checks(chk, chatter, prices)
     contradiction_checks(chk)
@@ -444,6 +445,57 @@ def availability_checks(chk: Checker) -> None:
             path.write_text(f"date,count,first_seen\n2024-03-01,10,{bad}\n", encoding="utf-8")
             chk.check(f"load_chatter: first_seen {bad!r} is rejected ({why})",
                       _rejects(lambda: lead_lag.load_chatter(str(path))))
+
+
+def _chatter_events(chatter: list[dict[str, Any]], prices: list[dict[str, Any]]) -> int:
+    return lead_lag.analyze(chatter, prices)["counts"]["chatter_events"]
+
+
+def bar_version_checks(chk: Checker) -> None:
+    """An event is judged on the bar that receives it, with the latest version usable at that bar's close."""
+    # Several versions of one day inside the same bar: only the last one counts (README: latest version at the close).
+    base, prices, shock = _shock_dataset(date(2024, 1, 1))
+    spike_day = prices[shock]["date"]
+    others = [r for r in base if r["date"] != spike_day]
+
+    def with_versions(*versions: tuple[int, Any]) -> list[dict[str, Any]]:
+        return others + [{"date": spike_day, "count": c, "first_seen": seen} for c, seen in versions]
+
+    at = lambda h, m: datetime.combine(spike_day, dtime(h, m))  # noqa: E731 - exchange-local time on the spike day
+    chk.check("same bar: 400 at 15:00 then 10 at 15:30 gives no chatter event (the close sees 10)",
+              _chatter_events(with_versions((400, at(15, 0)), (10, at(15, 30))), prices) == 0)
+    chk.check("same bar: 10 at 15:00 then 400 at 15:30 gives the event (the close sees 400)",
+              _chatter_events(with_versions((10, at(15, 0)), (400, at(15, 30))), prices) == 1)
+    chk.check("same bar: 400 at 15:00 then 10 at 17:00 (after the close) keeps the event: the revision counts from the next bar",
+              _chatter_events(with_versions((400, at(15, 0)), (10, at(17, 0))), prices) == 1)
+    chk.check("same bar: the order of the rows in the file does not matter",
+              _chatter_events(with_versions((10, at(15, 30)), (400, at(15, 0))), prices) == 0)
+    # Two bare dates on the weekend before a Monday bar: both become usable Monday, the later one wins.
+    bars = [r["date"] for r in prices]
+    friday = next(d for d in bars if d.weekday() == 4 and d > bars[110])
+    sat, sun = friday + timedelta(days=1), friday + timedelta(days=2)
+    wk = [r for r in others if r["date"] != friday]
+    wk += [{"date": friday, "count": 400, "first_seen": sat}, {"date": friday, "count": 10, "first_seen": sun}]
+    chk.check("same bar: two weekend exports before one Monday bar: the later one (10) is what the bar sees, no event",
+              _chatter_events(wk, prices) == 0)
+
+    # The baseline of an event is taken on the bar that receives it, not on the date the value became available.
+    # Friday's spike is a bare date: usable from Saturday, so it lands on Monday's bar. The 60 days before it were
+    # null when first seen and were backfilled on Sunday. At Monday's close the backfill is known, at Saturday's not.
+    spike_friday = {"date": friday, "count": 400, "first_seen": friday}
+    backfilled = []
+    for r in others:
+        if r["date"] < friday:
+            backfilled.append({"date": r["date"], "count": None, "first_seen": r["first_seen"]})
+            backfilled.append({"date": r["date"], "count": r["count"], "first_seen": datetime.combine(sun, dtime(9, 0))})
+        elif r["date"] != friday:
+            backfilled.append(r)
+    backfilled.append(spike_friday)
+    chk.check("baseline date: a weekend value is judged against the baseline known at the Monday bar that gets it",
+              _chatter_events(backfilled, prices) == 1)
+    no_baseline = [r for r in others if r["date"] > friday] + [spike_friday]
+    chk.check("baseline date: control, with no earlier days at all the spike has no baseline and is not an event",
+              _chatter_events(no_baseline, prices) == 0)
 
 
 def parameter_checks(chk: Checker, chatter: list[dict[str, Any]], prices: list[dict[str, Any]]) -> None:

@@ -13,6 +13,10 @@ NEXT price bar (an export made after the close must not look available on the sa
 time (exchange-local wall clock, no UTC offset) is compared with the bar close time (--bar-close, default
 16:00): at or before it the value is usable on that bar, after it only from the next bar.
 
+Versions: for each day the bar sees the latest version usable at its close; several versions of one day inside the
+same bar count as the last one. A chatter event is judged on the bar that receives it (weekend or holiday values
+fall to the next bar) with the trailing baseline taken as of that bar.
+
 Scope: the code analyzes daily aggregate counts (one number per date, with when it was first seen).
 It does not load individual news items or their publication or receipt times.
 
@@ -311,29 +315,35 @@ def chatter_z(count: int, mean: float, std: float) -> float:
     return (math.log1p(count) - mean) / max(std, STD_FLOOR)
 
 
-def detect_chatter_events(index: VintageIndex, p: Params) -> list[tuple[date, date]]:
-    """Return (effective_day, day) per chatter event, using only data visible at each vintage.
+def detect_chatter_events(index: VintageIndex, p: Params, bar_dates: Sequence[date]) -> list[tuple[date, date]]:
+    """Return (bar_date, day) per chatter event, using only what is usable at the close of that bar.
 
-    Each vintage of each day is judged against the baseline as seen when it became available;
-    the first triggering vintage wins and the date it became available (see `available_from`) is the
-    effective day: the event belongs to the first price bar on or after it.
+    A vintage becomes usable on `available_from`, and the first price bar on or after that date is the bar that
+    receives it (a weekend or holiday falls to the next bar). Each such bar is a decision time: the count of
+    `day` is the latest version usable at that bar's close (several versions inside one bar: the last one
+    counts), and the baseline is taken as of the same bar, not as of the earlier availability date. The first
+    bar whose count passes the thresholds is the event; vintages that become usable after the last bar are
+    ignored.
     """
     events = []
     for day in index.days():
         if p.tracking_start is not None and day < p.tracking_start:
             continue
-        for avail, count in index.vintages(day):
+        receiving = sorted({bar_dates[b] for avail, _ in index.vintages(day)
+                            if (b := bisect.bisect_left(bar_dates, avail)) < len(bar_dates)})
+        for bar in receiving:
+            count = index.value_at(day, bar)
             if count is None or count < p.min_count:
                 continue
-            mean, std, n = baseline_stats(index, day, avail, p.tracking_start)
+            mean, std, n = baseline_stats(index, day, bar, p.tracking_start)
             if n >= MIN_BASELINE_DAYS and chatter_z(count, mean, std) >= p.chatter_z:
-                events.append((avail, day))
+                events.append((bar, day))
                 break
     return events
 
 
 def event_bars(events: Iterable[tuple[date, date]], bar_dates: Sequence[date]) -> list[int]:
-    """Bar index of each chatter event: the first bar on or after its effective day; later events are dropped."""
+    """Bar index of each chatter event: the first bar on or after its effective date; later events are dropped."""
     bars = []
     for effective, _ in events:
         b = bisect.bisect_left(bar_dates, effective)
@@ -713,7 +723,7 @@ def _segment_result(price_on: Sequence[int], chat_on: Sequence[int], seg: Segmen
 def _caveats(mode: str, rows: Sequence[dict[str, Any]], p: Params) -> list[str]:
     notes = ["Daily bars: ordering inside one bar cannot be resolved; same-bar onsets count as simultaneous.",
              "Verdicts describe timing association in this sample only; a lead is not a causal or tradable claim.",
-             "Events and coverage use only values visible by their first_seen; a later revision or backfill counts "
+             "Events and coverage use only values visible by their first_seen, as of the bar that receives the event (the latest version usable at its close); a later revision or backfill counts "
              "only from its own first_seen onward, never retroactively.",
              "Availability rule: a date-only first_seen is usable only from the next price bar; a first_seen with a "
              f"time is usable on its own bar if it is at or before the bar close ({p.bar_close.strftime('%H:%M')}), "
@@ -764,7 +774,7 @@ def analyze(chatter_rows: Sequence[dict[str, Any]], price_rows: Sequence[dict[st
         return known / span
 
     price_events = detect_price_events(closes, p.price_z)
-    chat_events = detect_chatter_events(index, p)
+    chat_events = detect_chatter_events(index, p, bar_dates)
     chat_bars = event_bars(chat_events, bar_dates)
     price_on = episode_onsets(price_events, p.merge_gap)
     chat_on = episode_onsets(chat_bars, p.merge_gap)

@@ -111,5 +111,5 @@ Run it once per pull, for example `python append_pull.py raw_pull.json chatter.c
 
 1. A daily job pulls the series and saves the raw response together with the pull date. Keep raw responses outside the repository.
 2. Build `chatter.csv` with one row per (date, pull) vintage: `date` = the bucket day, `count` = value in that pull, `first_seen` = pull date (or the exchange-local pull time). Later pulls of the same day add vintages; do not overwrite earlier ones.
-3. Run `lead_lag.py` on the vintage file. It reads each value as first seen, and only from the price bar the availability rule allows (a bare pull date: the next bar; a pull time: compared with `--bar-close`), so provisional values stay provisional.
+3. Run `lead_lag.py` on the vintage file. For each day it uses the latest version usable at the close of a bar, and a version only from the price bar the availability rule allows (a bare pull date: the next bar; a pull time: compared with `--bar-close`), so provisional values stay provisional until a later pull replaces them.
 4. Never commit real exports or keys.
