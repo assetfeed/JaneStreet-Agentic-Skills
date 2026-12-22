@@ -29,6 +29,12 @@ A focused collection of reusable agent skills for quantitative trading, market m
 | [Pre-Trade Risk Controls](skills/pre-trade-risk-controls/) | Order limits, stale-data checks, throttles, and kill switches |
 | [Production Trading Operations](skills/production-trading-operations/) | Monitoring, reconciliation, release readiness, and incident response |
 
+### Alternative data and event analysis
+
+| Skill | Purpose |
+|---|---|
+| [Chatter Lead-Lag](skills/chatter-lead-lag/) | Whether discussion volume appears before, after, or with a price move: point-in-time clocks, placebo baselines, holdout, and null results |
+
 ### Mathematics, software, and learning
 
 | Skill | Purpose |

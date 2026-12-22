@@ -15,6 +15,7 @@ NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 UPSTREAM_SHA256 = "9190b68440ad99be4d865c63b87939f23a362efac0776c5a67c93d1498bb5e37"
 EXPECTED_SKILLS = {
     "agent-based-market-simulation",
+    "chatter-lead-lag",
     "code-understanding",
     "etf-arbitrage",
     "exchange-gateway-engineering",
