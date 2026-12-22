@@ -590,42 +590,84 @@ def contradiction_checks(chk: Checker) -> None:
 
 def _adapter_snippet() -> str:
     text = (HERE.parent / "references" / "assetfeed-adapter.md").read_text(encoding="utf-8")
-    match = re.search(r"```python\n(import csv.*?)```", text, re.S)
+    match = re.search(r"```python\n(import argparse.*?)```", text, re.S)
     if match is None:
         raise SystemExit("assetfeed-adapter.md: append snippet not found")
     return match.group(1)
 
 
 def adapter_checks(chk: Checker) -> None:
-    """The documented append snippet stamps the pull date and drops the day that was still open then."""
-    series = [{"date": d, "value": v} for d, v in (("2026-01-03", 10), ("2026-01-04", None), ("2026-01-05", 12))]
+    """The documented append snippet: UTC pull day filters the open day, the exchange-local date stamps first_seen."""
+    series = [{"date": d, "value": v} for d, v in
+              (("2026-01-03", 10), ("2026-01-04", None), ("2026-01-05", 12), ("2026-01-06", 14))]
     payload = json.dumps({"success": True, "data": {"series": series}})
-    pulled = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc).timestamp()   # long before this test runs
+    noon_jan5 = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc).timestamp()   # long before this test runs
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as work:
         script = Path(work) / "append_pull.py"
         script.write_text(_adapter_snippet(), encoding="utf-8")
         raw = Path(tmp) / "raw_pull.json"
         raw.write_text(payload, encoding="utf-8")
-        os.utime(raw, (pulled, pulled))
-        out = Path(tmp) / "chatter.csv"
-        subprocess.run([sys.executable, "-I", str(script), str(raw), str(out)], check=True)
-        got = [(r["date"], r["count"], r["first_seen"]) for r in csv.DictReader(out.open(encoding="utf-8"))]
-        want = [("2026-01-03", "10", "2026-01-05"), ("2026-01-04", "", "2026-01-05")]
-        chk.check("adapter: first_seen is the pull date (file time), not the processing date; open day dropped",
-                  got == want, str(got))
-        out2 = Path(tmp) / "chatter2.csv"
-        subprocess.run([sys.executable, "-I", str(script), str(raw), str(out2), "2026-01-04"], check=True)
-        got2 = [(r["date"], r["count"], r["first_seen"]) for r in csv.DictReader(out2.open(encoding="utf-8"))]
-        chk.check("adapter: an explicit pull date overrides the file time",
-                  got2 == [("2026-01-03", "10", "2026-01-04")], str(got2))
-        bad = subprocess.run([sys.executable, "-I", str(script), str(raw), str(Path(tmp) / "c3.csv"), "not-a-date"],
-                             capture_output=True, text=True)
-        chk.check("adapter: a malformed pull date is refused", bad.returncode != 0)
+        runs = iter(range(1000))
+
+        def pull(*args: str, mtime: float = noon_jan5) -> tuple[int, list[tuple[str, str, str]] | None]:
+            """Run the snippet on a fresh output file; (exit code, rows as (date, count, first_seen) or None)."""
+            os.utime(raw, (mtime, mtime))
+            out = Path(tmp) / f"chatter{next(runs)}.csv"
+            done = subprocess.run([sys.executable, "-I", str(script), str(raw), str(out), *args],
+                                  capture_output=True, text=True)
+            if done.returncode != 0 or not out.exists():
+                return done.returncode, None
+            with out.open(encoding="utf-8") as fh:
+                return done.returncode, [(r["date"], r["count"], r["first_seen"]) for r in csv.DictReader(fh)]
+
+        def at(day: int, hour: int, minute: int = 0) -> float:
+            return datetime(2026, 1, day, hour, minute, tzinfo=timezone.utc).timestamp()
+
+        three = lambda stamp: [("2026-01-03", "10", stamp), ("2026-01-04", "", stamp), ("2026-01-05", "12", stamp)]  # noqa: E731
+        two = lambda stamp: [("2026-01-03", "10", stamp), ("2026-01-04", "", stamp)]  # noqa: E731
+
+        # Pulled 2026-01-06 01:30 UTC = 2026-01-05 20:30 in New York (-05:00): the UTC day 01-06 was still open,
+        # but the pull happened on the local date 01-05.
+        got = pull("--exchange-tz=-05:00", mtime=at(6, 1, 30))[1]
+        chk.check("adapter: first_seen is the exchange-local date of the pull, the open UTC day is still dropped",
+                  got == three("2026-01-05"), str(got))
+        # Local date later than the UTC date: 2026-01-05 20:00 UTC = 2026-01-06 05:00 in Tokyo (+09:00).
+        got = pull("--exchange-tz=+09:00", mtime=at(5, 20))[1]
+        chk.check("adapter: a zone ahead of UTC stamps the later local date while the UTC day (01-05) is dropped",
+                  got == two("2026-01-06"), str(got))
+        # Zone unknown: the local date can be one day later than the UTC date, so take the next date (careful).
+        got = pull(mtime=at(6, 1, 30))[1]
+        chk.check("adapter: without an exchange zone first_seen is the day after the UTC pull date (cautious)",
+                  got == three("2026-01-07"), str(got))
+        got = pull()[1]
+        chk.check("adapter: file time 2026-01-05 12:00 UTC without a zone: open day dropped, first_seen 2026-01-06",
+                  got == two("2026-01-06"), str(got))
+        # An explicit pull moment replaces the file time.
+        got = pull("2026-01-06T01:30", "--exchange-tz=-05:00", mtime=at(20, 0))[1]
+        chk.check("adapter: an explicit UTC pull time overrides the file time and still maps to the local date",
+                  got == three("2026-01-05"), str(got))
+        # A bare pull date has no time of day, so the local date is unclear: cautious next date, whatever the zone.
+        got = pull("2026-01-04", "--exchange-tz=-05:00")[1]
+        chk.check("adapter: an explicit pull date without a time is cautious: next date; the UTC day still filters",
+                  got == [("2026-01-03", "10", "2026-01-05")], str(got))
+        try:
+            import zoneinfo
+            zoneinfo.ZoneInfo("America/New_York")
+        except Exception:  # noqa: BLE001 - no time zone database on this machine (Windows without tzdata)
+            print("SKIP  adapter: IANA zone name (no time zone database installed here)")
+        else:
+            got = pull("--exchange-tz=America/New_York", mtime=at(6, 1, 30))[1]
+            chk.check("adapter: an IANA zone name works like the fixed offset (winter time)",
+                      got == three("2026-01-05"), str(got))
+        chk.check("adapter: a malformed pull date is refused", pull("not-a-date")[0] != 0)
+        chk.check("adapter: an unknown exchange zone is refused, not guessed",
+                  pull("--exchange-tz=Mars/Base")[0] != 0 and pull("--exchange-tz=-5")[0] != 0)
 
         # The header is written when the file is missing or empty, and only then.
         header = "date,count,first_seen"
         blank = Path(tmp) / "blank.csv"
         blank.write_text("", encoding="utf-8")
+        os.utime(raw, (noon_jan5, noon_jan5))
         subprocess.run([sys.executable, "-I", str(script), str(raw), str(blank)], check=True)
         lines = blank.read_text(encoding="utf-8").splitlines()
         chk.check("adapter: an existing but empty file gets the header", lines[:1] == [header] and len(lines) == 3,
