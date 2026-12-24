@@ -706,6 +706,22 @@ def adapter_checks(chk: Checker) -> None:
         chk.check("adapter: real offsets at the edges are accepted",
                   all(pull(f"--exchange-tz={z}")[0] == 0 for z in good))
 
+        # The curl examples ask for a window that every key can request.
+        doc = (HERE.parent / "references" / "assetfeed-adapter.md").read_text(encoding="utf-8")
+        asked = re.findall(r"kind=mentions&days=(\d+)", doc)
+        chk.check("adapter: both curl examples ask for 7 days", asked == ["7", "7"], str(asked))
+        # Daily 7-day pulls that end two days before the pull: the file grows by one new day per pull.
+        history = Path(tmp) / "history.csv"
+        for first, pulled in ((1, "2026-02-09T21:00"), (2, "2026-02-10T21:00")):
+            week = Path(tmp) / f"week{first}.json"
+            week.write_text(json.dumps({"success": True, "data": {"series": [
+                {"date": f"2026-02-{day:02d}", "value": day} for day in range(first, first + 7)]}}), encoding="utf-8")
+            subprocess.run([sys.executable, "-I", str(script), str(week), str(history), pulled,
+                            "--exchange-tz=-05:00"], capture_output=True, text=True, check=True)
+        rows = lead_lag.load_chatter(str(history))
+        chk.check("adapter: two 7-day pulls a day apart give 8 days, each pull kept as its own vintage",
+                  len(rows) == 14 and len({r["date"] for r in rows}) == 8, str(len(rows)))
+
         # Two pulls on one local day keep their order, whatever order they are appended in.
         def append(out: Path, value: int, pulled: str, *args: str) -> int:
             saved = Path(tmp) / f"same_day{next(runs)}.json"

@@ -11,7 +11,7 @@ GET https://api.assetfeed.com/api/v2/get_chart_data?class=<class>&identifier=<id
 - Auth: header `X-Api-Token`.
 - `class`: `crypto`, `stock`, `etf`, `forex` or `commodity`.
 - `identifier`: a coin as symbol or slug (`BTC` or `bitcoin`, not `BTCUSDT`), a stock or ETF ticker (`AAPL`, `SPY`), a forex pair (`EUR-USD`), a commodity slug or ticker.
-- `days`: one of 3, 7, 14, 30, 90, 180, 365. How many of them a request may use depends on the key.
+- `days`: one of 3, 7, 14, 30, 90, 180, 365. How many of them a request may use depends on the key; a longer window than that is refused with 403. The examples below ask for 7.
 - `kind=mentions`: count of discussion mentions per day.
 - `kind=index`: a sentiment-style index; values can be null.
 - The key must come from the environment variable `ASSETFEED_API_KEY`. Never write it to a file, a log, a committed output, or an example command with a literal key. If the variable is not set, ask the user once to set it; do not guess or fall back to anything else.
@@ -20,14 +20,14 @@ bash:
 
 ```bash
 curl -s -H "X-Api-Token: $ASSETFEED_API_KEY" \
-  "https://api.assetfeed.com/api/v2/get_chart_data?class=CLASS&identifier=IDENTIFIER&kind=mentions&days=365" \
+  "https://api.assetfeed.com/api/v2/get_chart_data?class=CLASS&identifier=IDENTIFIER&kind=mentions&days=7" \
   -o raw_pull.json
 ```
 
 PowerShell:
 
 ```powershell
-curl.exe -s -H "X-Api-Token: $env:ASSETFEED_API_KEY" "https://api.assetfeed.com/api/v2/get_chart_data?class=CLASS&identifier=IDENTIFIER&kind=mentions&days=365" -o raw_pull.json
+curl.exe -s -H "X-Api-Token: $env:ASSETFEED_API_KEY" "https://api.assetfeed.com/api/v2/get_chart_data?class=CLASS&identifier=IDENTIFIER&kind=mentions&days=7" -o raw_pull.json
 ```
 
 Write the output outside the repository.
@@ -161,7 +161,7 @@ The header line `date,count,first_seen` is written when the file does not exist 
 
 ## Snapshot recipe
 
-1. A daily job pulls the series and saves the raw response together with the pull moment (UTC). Keep raw responses outside the repository.
+1. A daily job pulls the series (7 days are enough, the pulls overlap, so the file grows by one new day per pull) and saves the raw response together with the pull moment (UTC). Keep raw responses outside the repository.
 2. Build `chatter.csv` with one row per (date, pull) vintage: `date` = the bucket day, `count` = value in that pull, `first_seen` = the exchange-local pull time (or the cautious bare date). Later pulls of the same day add vintages; do not overwrite earlier ones.
 3. Run `lead_lag.py` on the vintage file. For each day it uses the latest version usable at the close of a bar, and a version only from the price bar the availability rule allows (a bare pull date: the next bar; a pull time: compared with `--bar-close`), so provisional values stay provisional until a later pull replaces them.
 4. Never commit real exports or keys.
