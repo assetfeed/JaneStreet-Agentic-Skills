@@ -11,7 +11,7 @@ GET https://api.assetfeed.com/api/v2/get_chart_data?class=<class>&identifier=<id
 - Auth: header `X-Api-Token`.
 - `class`: `crypto`, `stock`, `etf`, `forex` or `commodity`.
 - `identifier`: a coin as symbol or slug (`BTC` or `bitcoin`, not `BTCUSDT`), a stock or ETF ticker (`AAPL`, `SPY`), a forex pair (`EUR-USD`), a commodity slug or ticker.
-- `days`: one of 3, 7, 14, 30, 90, 180, 365. How many of them a request may use depends on the key; a longer window than that is refused with 403. The examples below ask for 7.
+- `days`: one of 3, 7, 14, 30, 90, 180, 365. How many of them a request may use depends on the key; a longer window than that is refused with 403. The examples below ask for 7 unless `ASSETFEED_DAYS` is set. With a key that includes more days, set it to 14, 30, 90, 180 or 365.
 - `kind=mentions`: count of discussion mentions per day.
 - `kind=index`: a sentiment-style index; values can be null.
 - The key must come from the environment variable `ASSETFEED_API_KEY`. Never write it to a file, a log, a committed output, or an example command with a literal key. If the variable is not set, ask the user once to set it; do not guess or fall back to anything else.
@@ -20,14 +20,15 @@ bash:
 
 ```bash
 curl -s -H "X-Api-Token: $ASSETFEED_API_KEY" \
-  "https://api.assetfeed.com/api/v2/get_chart_data?class=CLASS&identifier=IDENTIFIER&kind=mentions&days=7" \
+  "https://api.assetfeed.com/api/v2/get_chart_data?class=CLASS&identifier=IDENTIFIER&kind=mentions&days=${ASSETFEED_DAYS:-7}" \
   -o raw_pull.json
 ```
 
 PowerShell:
 
 ```powershell
-curl.exe -s -H "X-Api-Token: $env:ASSETFEED_API_KEY" "https://api.assetfeed.com/api/v2/get_chart_data?class=CLASS&identifier=IDENTIFIER&kind=mentions&days=7" -o raw_pull.json
+$days = if ($env:ASSETFEED_DAYS) { $env:ASSETFEED_DAYS } else { 7 }
+curl.exe -s -H "X-Api-Token: $env:ASSETFEED_API_KEY" "https://api.assetfeed.com/api/v2/get_chart_data?class=CLASS&identifier=IDENTIFIER&kind=mentions&days=$days" -o raw_pull.json
 ```
 
 Write the output outside the repository.
@@ -53,7 +54,7 @@ A successful answer (the values here are invented):
 }
 ```
 
-Errors come with `success: false` and an `error` object with a `message`. The HTTP status is 401 for a missing or wrong key, 403 when `days` is longer than the key allows, 422 for an unknown asset or bad parameters, and 429 when the request limit is reached.
+Errors come with `success: false` and an `error` object with a `message`. The HTTP status is 401 for a missing or wrong key, 403 when `days` is longer than the key allows, 422 for an unknown asset or bad parameters, and 429 when the key has no requests left or requests come too fast. The append snippet below turns these into a short message with what to do, and writes nothing.
 
 ## Append a pull to chatter.csv
 
@@ -97,9 +98,29 @@ def zone(text):
 
 tz = zone(args.exchange_tz) if args.exchange_tz else None
 raw, out = pathlib.Path(args.raw), pathlib.Path(args.out)
-payload = json.loads(raw.read_text(encoding="utf-8-sig"))
+NO_REQUESTS = "AssetFeed: this key has no requests left for now. Pull again later or check your account."
+BAD_KEY = "AssetFeed: the key was not accepted. Check ASSETFEED_API_KEY and pull again."
+HELP = {
+    "tier_restricted": "AssetFeed: this key does not include that many days. Set ASSETFEED_DAYS to 7 or fewer and pull again.",
+    "credits_exhausted": NO_REQUESTS,
+    "insufficient_credits": NO_REQUESTS,
+    "member_limit_reached": NO_REQUESTS,
+    "rate_limited": "AssetFeed: too many requests in a short time. Wait a while and pull again.",
+    "unauthenticated": BAD_KEY,
+    "invalid_api_key": BAD_KEY,
+    "too_many_invalid_keys": "AssetFeed: too many tries with a wrong key. Check ASSETFEED_API_KEY, wait, then pull again.",
+}
+try:
+    payload = json.loads(raw.read_text(encoding="utf-8-sig"))
+except (OSError, ValueError):
+    payload = None
+if not isinstance(payload, dict):
+    sys.exit("AssetFeed: no readable response was saved (missing, empty or not JSON). Nothing was written; pull again later.")
 if not payload.get("success"):
-    sys.exit(f"API error: {payload.get('error')}")
+    error = payload.get("error")
+    detail = error if isinstance(error, dict) else {"code": error, "message": payload.get("message")}
+    code = str(detail.get("code"))
+    sys.exit(HELP.get(code) or f"AssetFeed: the request was refused ({detail.get('message') or code}). Nothing was written.")
 
 pulled_at = None  # the pull moment in UTC, when it is known
 if args.pulled is None:

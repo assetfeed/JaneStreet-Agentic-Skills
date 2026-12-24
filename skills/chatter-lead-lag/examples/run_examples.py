@@ -708,8 +708,43 @@ def adapter_checks(chk: Checker) -> None:
 
         # The curl examples ask for a window that every key can request.
         doc = (HERE.parent / "references" / "assetfeed-adapter.md").read_text(encoding="utf-8")
-        asked = re.findall(r"kind=mentions&days=(\d+)", doc)
-        chk.check("adapter: both curl examples ask for 7 days", asked == ["7", "7"], str(asked))
+        asked = re.findall(r'kind=mentions&days=([^"]+)"', doc)
+        chk.check("adapter: both curl examples take the number of days from a setting",
+                  asked == ["${ASSETFEED_DAYS:-7}", "$days"], str(asked))
+        chk.check("adapter: without the setting the PowerShell example asks for 7 days",
+                  "$days = if ($env:ASSETFEED_DAYS) { $env:ASSETFEED_DAYS } else { 7 }" in doc)
+
+        # Refusals as the API sends them: a short message saying what to do, no traceback, nothing written.
+        def refused(body: str) -> tuple[int, str, bool]:
+            saved = Path(tmp) / f"refused{next(runs)}.json"
+            saved.write_text(body, encoding="utf-8")
+            out = Path(tmp) / f"refused{next(runs)}.csv"
+            done = subprocess.run([sys.executable, "-I", str(script), str(saved), str(out)],
+                                  capture_output=True, text=True)
+            return done.returncode, done.stderr.strip(), out.exists()
+
+        cases = (  # HTTP status, error code, words the message must contain
+            (401, "unauthenticated", "key was not accepted"),
+            (401, "invalid_api_key", "key was not accepted"),
+            (403, "tier_restricted", "ASSETFEED_DAYS to 7 or fewer"),
+            (429, "credits_exhausted", "no requests left"),
+            (429, "insufficient_credits", "no requests left"),
+            (429, "member_limit_reached", "no requests left"),
+            (429, "rate_limited", "Wait a while"),
+            (429, "too_many_invalid_keys", "wrong key"),
+            (422, "unavailable", "server text"),
+        )
+        for status, code, words in cases:
+            got = refused(json.dumps({"success": False, "error": {"code": code, "message": "server text"}}))
+            chk.check(f"adapter: HTTP {status} {code} gives a clear message and writes nothing",
+                      got[0] != 0 and words in got[1] and "Traceback" not in got[1] and not got[2], str(got))
+        for name, body, words in (("a blocked account", '{"error": "account_blocked"}', "account_blocked"),
+                                  ("a rejected parameter", '{"message": "The days must be 3 or 7."}', "days must be"),
+                                  ("an empty file", "", "no readable response"),
+                                  ("an HTML error page", "<html>502</html>", "no readable response")):
+            got = refused(body)
+            chk.check(f"adapter: {name} gives a clear message and writes nothing",
+                      got[0] != 0 and words in got[1] and "Traceback" not in got[1] and not got[2], str(got))
         # Daily 7-day pulls that end two days before the pull: the file grows by one new day per pull.
         history = Path(tmp) / "history.csv"
         for first, pulled in ((1, "2026-02-09T21:00"), (2, "2026-02-10T21:00")):
