@@ -470,9 +470,9 @@ def _components(edges: Sequence[tuple[int, int, int]]) -> list[list[tuple[int, i
     return list(groups.values())
 
 
-def _same_optimum(comp: Sequence[tuple[int, int, int]], pair: tuple[int, int], size: int, cost: int) -> bool:
-    """True if the component keeps the same optimum (size, total distance) after removing the edge `pair`."""
-    rest_cost, rest = _optimal_pairs([e for e in comp if e[:2] != pair])
+def _same_optimum(edges: Sequence[tuple[int, int, int]], size: int, cost: int) -> bool:
+    """True if these edges, what is left of a component, still reach its optimum (size, total distance)."""
+    rest_cost, rest = _optimal_pairs(edges)
     return (len(rest), rest_cost) == (size, cost)
 
 
@@ -483,8 +483,8 @@ class Matching:
     pairs: (price_index, chatter_index, ambiguous) of one optimal matching, ordered by distance. Which optimal
         matching is shown carries no meaning; the pairs flagged ambiguous must not be read for direction.
     open_price: one entry per price onset left without a partner. The entry lists the price indices that may be
-        the one left over: one index when the leftover is the same in every optimal matching, otherwise every
-        price onset of the connected group (which of them stays unmatched is arbitrary).
+        the one left over, that is those some optimal matching leaves unmatched. A price onset that every optimal
+        matching pairs is never listed.
     """
 
     pairs: list[tuple[int, int, bool]]
@@ -515,15 +515,16 @@ def match_onsets(price_on: Sequence[int], chat_on: Sequence[int], window: int) -
         best_cost, best = _optimal_pairs(comp) if len(comp) > 1 else (comp[0][2], [comp[0][:2]])
         dist = {(i, j): d for i, j, d in comp}
         # A pair is arbitrary if the matching can lose it and stay as large and as short.
-        flags = {pair: len(comp) > 1 and _same_optimum(comp, pair, len(best), best_cost) for pair in best}
+        flags = {pair: len(comp) > 1 and _same_optimum([e for e in comp if e[:2] != pair], len(best), best_cost)
+                 for pair in best}
         for pair in best:
             pairs.append((pair[0], pair[1], flags[pair], dist[pair]))
         comp_prices = sorted({i for i, _, _ in comp})
-        matched = {i for i, _ in best}
-        if any(flags.values()):
-            open_price.extend([tuple(comp_prices)] * (len(comp_prices) - len(best)))
-        else:
-            open_price.extend((i,) for i in comp_prices if i not in matched)
+        left = len(comp_prices) - len(best)
+        if left:  # only a price that some best matching does without may be the one left over
+            spare = tuple(i for i in comp_prices
+                          if _same_optimum([e for e in comp if e[0] != i], len(best), best_cost))
+            open_price.extend([spare] * left)
     pairs.sort(key=lambda t: (t[3], t[0], t[1]))
     return Matching([(i, j, amb) for i, j, amb, _ in pairs], open_price)
 
